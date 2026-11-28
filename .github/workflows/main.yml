@@ -28,7 +28,7 @@ jobs:
           Get-Volume | Format-Table DriveLetter, FileSystemLabel, Size, SizeRemaining
 
           if (-not (Test-Path "D:\")) {
-            throw "D: is not available on this runner. GTA V LITE download cancelled."
+            throw "D: is not available on this runner."
           }
 
           $drive = Get-PSDrive D
@@ -37,7 +37,7 @@ jobs:
           Write-Host "D: FREE SPACE: $freeGB GB"
 
           if ($freeGB -lt 65) {
-            throw "Not enough free space on D:. At least 65 GB is required for the download."
+            throw "Not enough free space on D:. At least 65 GB is required."
           }
 
           New-Item -ItemType Directory -Force -Path "D:\GTA V LITE" | Out-Null
@@ -67,11 +67,16 @@ jobs:
             "${env:LOCALAPPDATA}\Google\Chrome\Application\chrome.exe"
           )
 
-          $chrome = $chromeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $chrome = $chromeCandidates |
+            Where-Object { $_ -and (Test-Path $_) } |
+            Select-Object -First 1
 
           if (-not $chrome) {
-            throw "Google Chrome was not found on this runner."
+            throw "Google Chrome was not found."
           }
+
+          $defaultProfile = Join-Path $profileDir "Default"
+          New-Item -ItemType Directory -Force -Path $defaultProfile | Out-Null
 
           $preferences = @{
             download = @{
@@ -86,18 +91,14 @@ jobs:
             }
           } | ConvertTo-Json -Depth 10
 
-          $defaultProfile = Join-Path $profileDir "Default"
-          New-Item -ItemType Directory -Force -Path $defaultProfile | Out-Null
-
-          $preferences | Set-Content -LiteralPath (Join-Path $defaultProfile "Preferences") -Encoding UTF8
+          $preferences | Set-Content (Join-Path $defaultProfile "Preferences") -Encoding UTF8
 
           Write-Host "================================"
           Write-Host "STARTING GTA V LITE DOWNLOAD"
           Write-Host "================================"
-          Write-Host "Browser: $chrome"
+          Write-Host "Chrome: $chrome"
           Write-Host "Destination: $downloadDir"
-          Write-Host "Expected size: approximately 43.9 GB"
-          Write-Host ""
+          Write-Host "Expected size: 43.9 GB"
 
           $chromeArgs = @(
             "--headless=new",
@@ -105,8 +106,10 @@ jobs:
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-extensions",
+            "--disable-features=DownloadBubble",
             "--user-data-dir=$profileDir",
-            "--disable-dev-shm-usage",
+            "--enable-logging",
+            "--v=1",
             $url
           )
 
@@ -117,26 +120,32 @@ jobs:
           $lastTime = Get-Date
           $lastReport = Get-Date
           $completedFile = $null
+          $lastFileState = ""
 
           while (((Get-Date) - $startTime).TotalMinutes -lt 240) {
             Start-Sleep -Seconds 5
 
-            $partial = Get-ChildItem -LiteralPath $downloadDir -Filter "*.crdownload" -File -ErrorAction SilentlyContinue |
+            $files = @(
+              Get-ChildItem -LiteralPath $downloadDir -File -Force -ErrorAction SilentlyContinue
+            )
+
+            $partial = $files |
+              Where-Object { $_.Name -like "*.crdownload" } |
               Sort-Object LastWriteTime -Descending |
               Select-Object -First 1
 
-            $zip = Get-ChildItem -LiteralPath $downloadDir -Filter "*.zip" -File -ErrorAction SilentlyContinue |
+            $zip = $files |
+              Where-Object { $_.Extension -eq ".zip" } |
               Sort-Object LastWriteTime -Descending |
               Select-Object -First 1
 
-            if ($zip -and -not $partial) {
-              if ($zip.Length -gt 1GB) {
-                $completedFile = $zip.FullName
-                break
-              }
+            if ($zip -and -not $partial -and $zip.Length -gt 1GB) {
+              $completedFile = $zip.FullName
+              break
             }
 
             $currentBytes = 0
+
             if ($partial) {
               $currentBytes = $partial.Length
             } elseif ($zip) {
@@ -146,26 +155,40 @@ jobs:
             $now = Get-Date
             $elapsed = ($now - $lastTime).TotalSeconds
 
-            if (($now - $lastReport).TotalSeconds -ge 15) {
-              $downloadedGB = [math]::Round($currentBytes / 1GB, 2)
-              $percent = [math]::Min(100, [math]::Round(($currentBytes / (43.9GB)) * 100, 2))
+            if (($now - $lastReport).TotalSeconds -ge 10) {
+              $downloadedGB = [math]::Round($currentBytes / 1GB, 3)
+              $percent = [math]::Round(($currentBytes / 43.9GB) * 100, 2)
 
               $speed = 0
+
               if ($elapsed -gt 0) {
                 $speed = [math]::Max(0, ($currentBytes - $lastBytes) / $elapsed)
               }
 
               $speedMB = [math]::Round($speed / 1MB, 2)
-              $remaining = 43.9GB - $currentBytes
+              $eta = "Calculating..."
 
               if ($speed -gt 0) {
-                $etaSeconds = [math]::Max(0, $remaining / $speed)
-                $eta = [TimeSpan]::FromSeconds($etaSeconds).ToString("hh\:mm\:ss")
-              } else {
-                $eta = "Calculating..."
+                $remaining = [math]::Max(0, 43.9GB - $currentBytes)
+                $eta = [TimeSpan]::FromSeconds($remaining / $speed).ToString("hh\:mm\:ss")
               }
 
               Write-Host "DOWNLOAD: $downloadedGB / 43.9 GB ($percent%) | SPEED: $speedMB MB/s | ETA: $eta"
+
+              if ($currentBytes -eq 0) {
+                $state = ($files | ForEach-Object {
+                  "$($_.Name) ($($_.Length) bytes)"
+                }) -join "; "
+
+                if ($state -ne $lastFileState) {
+                  Write-Host "DOWNLOAD FOLDER CONTENTS: $state"
+                  $lastFileState = $state
+                }
+
+                if ($browser.HasExited) {
+                  Write-Host "Chrome process exited. Checking for downloaded files..."
+                }
+              }
 
               $lastBytes = $currentBytes
               $lastTime = $now
@@ -174,11 +197,27 @@ jobs:
           }
 
           if (-not $completedFile) {
-            throw "Download did not finish within 240 minutes. Check the Chrome download and Gofile response."
+            Write-Host "================================"
+            Write-Host "DOWNLOAD DIAGNOSTICS"
+            Write-Host "================================"
+
+            Get-ChildItem -LiteralPath $downloadDir -Force -ErrorAction SilentlyContinue |
+              Select-Object Name, Length, LastWriteTime |
+              Format-Table -AutoSize
+
+            $chromeLog = Join-Path $profileDir "chrome_debug.log"
+
+            if (Test-Path $chromeLog) {
+              Write-Host "Recent Chrome log:"
+              Get-Content $chromeLog -Tail 40
+            }
+
+            throw "Gofile download was not completed. Check Chrome diagnostics above."
           }
 
-          Write-Host ""
+          Write-Host "================================"
           Write-Host "DOWNLOAD COMPLETED"
+          Write-Host "================================"
           Write-Host "File: $completedFile"
           Write-Host "Size: $([math]::Round((Get-Item $completedFile).Length / 1GB, 2)) GB"
 
@@ -215,12 +254,14 @@ jobs:
             "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
           )
 
-          $sevenZip = $sevenZipCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $sevenZip = $sevenZipCandidates |
+            Where-Object { $_ -and (Test-Path $_) } |
+            Select-Object -First 1
 
           if (-not $sevenZip) {
-            $sevenZipCommand = Get-Command 7z.exe -ErrorAction SilentlyContinue
-            if ($sevenZipCommand) {
-              $sevenZip = $sevenZipCommand.Source
+            $command = Get-Command 7z.exe -ErrorAction SilentlyContinue
+            if ($command) {
+              $sevenZip = $command.Source
             }
           }
 
@@ -231,11 +272,9 @@ jobs:
               throw "7-Zip extraction failed with exit code $LASTEXITCODE."
             }
           } else {
-            Write-Host "7-Zip not found. Using Windows Expand-Archive."
             Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
           }
 
-          Write-Host ""
           Write-Host "EXTRACTION COMPLETED"
 
           $gameExe = Get-ChildItem -LiteralPath $destination -Filter "GTA5.exe" -File -Recurse -ErrorAction SilentlyContinue |
@@ -247,12 +286,11 @@ jobs:
           }
 
           if (-not $gameExe) {
-            Write-Host "WARNING: GTA5.exe or PlayGTAV.exe was not found."
-            Write-Host "The archive may use a different executable name."
-          } else {
-            Write-Host "GAME EXECUTABLE: $($gameExe.FullName)"
-            "GTA_GAME_EXE=$($gameExe.FullName)" | Out-File $env:GITHUB_ENV -Append
+            throw "GTA5.exe or PlayGTAV.exe was not found after extraction."
           }
+
+          Write-Host "GAME EXECUTABLE: $($gameExe.FullName)"
+          "GTA_GAME_EXE=$($gameExe.FullName)" | Out-File $env:GITHUB_ENV -Append
 
       # ==========================================
       # 4. CREAR ACCESO DIRECTO
@@ -265,7 +303,7 @@ jobs:
           $gameExe = $env:GTA_GAME_EXE
 
           if (-not $gameExe -or -not (Test-Path -LiteralPath $gameExe)) {
-            throw "Game executable not found. Cannot create desktop shortcut."
+            throw "Game executable not found."
           }
 
           $desktop = "C:\Users\Public\Desktop"
@@ -281,12 +319,11 @@ jobs:
           $shortcut.Description = "GTA V LITE"
           $shortcut.Save()
 
-          Write-Host "Desktop shortcut created:"
-          Write-Host $shortcutPath
-          Write-Host "The game will NOT be launched automatically."
+          Write-Host "Desktop shortcut created."
+          Write-Host "Game will NOT be launched automatically."
 
       # ==========================================
-      # 5. CONFIGURAR WINDOWS RDP
+      # 5. CONFIGURAR RDP
       # ==========================================
       - name: Configure Windows RDP
         shell: pwsh
