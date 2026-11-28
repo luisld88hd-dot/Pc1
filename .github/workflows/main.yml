@@ -13,6 +13,82 @@ jobs:
     timeout-minutes: 350
 
     steps:
+      # ==========================================
+      # DESCARGAR Y PREPARAR GTA V LITE
+      # ==========================================
+      - name: Descargar y preparar GTA V LITE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $url = "https://store-na-phx-3.gofile.io/download/web/6c82a57d-9e3e-4b1f-a21d-cb78fff8a2c0/GTA%20V%20LITE%20V13.2%20OptiJuegos.zip"
+
+          $zip = Join-Path $env:TEMP "GTA_V_LITE.zip"
+          $gameFolder = "C:\Games\GTA V LITE"
+          $publicDesktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
+
+          Write-Host "================================"
+          Write-Host "DESCARGANDO GTA V LITE"
+          Write-Host "================================"
+
+          Invoke-WebRequest -Uri $url -OutFile $zip
+
+          if (-not (Test-Path $zip) -or (Get-Item $zip).Length -eq 0) {
+            throw "La descarga del ZIP fallo o el archivo esta vacio."
+          }
+
+          Write-Host "Descarga completada."
+          Write-Host "Extrayendo archivos..."
+
+          New-Item -ItemType Directory -Path $gameFolder -Force | Out-Null
+
+          Expand-Archive -Path $zip -DestinationPath $gameFolder -Force
+
+          Write-Host "Buscando ejecutable principal..."
+
+          $exe = Get-ChildItem -Path $gameFolder -Filter "*.exe" -File -Recurse |
+            Where-Object {
+              $_.Name -in @("GTA5.exe", "PlayGTAV.exe")
+            } |
+            Select-Object -First 1
+
+          if (-not $exe) {
+            $candidates = @(Get-ChildItem -Path $gameFolder -Filter "*.exe" -File -Recurse)
+
+            if ($candidates.Count -eq 1) {
+              $exe = $candidates[0]
+            } else {
+              Write-Host "Ejecutables encontrados:"
+              $candidates | ForEach-Object {
+                Write-Host $_.FullName
+              }
+
+              throw "No se pudo identificar automaticamente el ejecutable principal."
+            }
+          }
+
+          Write-Host "Ejecutable: $($exe.FullName)"
+
+          $shortcutPath = Join-Path $publicDesktop "GTA V LITE.lnk"
+
+          $shell = New-Object -ComObject WScript.Shell
+          $shortcut = $shell.CreateShortcut($shortcutPath)
+
+          $shortcut.TargetPath = $exe.FullName
+          $shortcut.WorkingDirectory = $exe.DirectoryName
+          $shortcut.Description = "GTA V LITE V13.2 OptiJuegos"
+          $shortcut.Save()
+
+          Remove-Item $zip -Force
+
+          Write-Host "================================"
+          Write-Host "GTA V LITE PREPARADO"
+          Write-Host "Acceso directo: $shortcutPath"
+          Write-Host "================================"
+
+      # ==========================================
+      # CONFIGURAR WINDOWS RDP
+      # ==========================================
       - name: Configure Windows RDP
         shell: pwsh
         run: |
@@ -37,6 +113,9 @@ jobs:
 
           Write-Host "RDP configured."
 
+      # ==========================================
+      # CREAR USUARIO Y CONTRASEÑA
+      # ==========================================
       - name: Create RDP User and Password
         shell: pwsh
         run: |
@@ -83,13 +162,15 @@ jobs:
 
           "RDP_PASSWORD=$password" | Out-File $env:GITHUB_ENV -Append
 
-          Write-Host ""
           Write-Host "================================"
           Write-Host "RDP USER CREATED"
           Write-Host "USERNAME: Skyro"
           Write-Host "PASSWORD: $password"
           Write-Host "================================"
 
+      # ==========================================
+      # VERIFICAR RDP
+      # ==========================================
       - name: Verify RDP Service
         shell: pwsh
         run: |
@@ -115,6 +196,9 @@ jobs:
 
           Write-Host "RDP port 3389 is ready."
 
+      # ==========================================
+      # COMPROBAR OPENSSH
+      # ==========================================
       - name: Check OpenSSH Client
         shell: pwsh
         run: |
@@ -135,6 +219,9 @@ jobs:
           Write-Host "OpenSSH: $($ssh.Source)"
           Write-Host "SSH Keygen: $($sshKeygen.Source)"
 
+      # ==========================================
+      # GENERAR CLAVE SSH
+      # ==========================================
       - name: Generate Passwordless SSH Key
         shell: pwsh
         run: |
@@ -165,6 +252,9 @@ jobs:
 
           Write-Host "Passwordless SSH key created successfully."
 
+      # ==========================================
+      # PINGGY TCP TUNNEL CON RECONEXION
+      # ==========================================
       - name: Pinggy TCP Tunnel Auto Reconnect
         shell: pwsh
         run: |
@@ -228,7 +318,7 @@ jobs:
                 -PassThru `
                 -WindowStyle Hidden
 
-              # Esperar hasta 180 segundos por la dirección TCP
+              # Esperar hasta 180 segundos por la direccion TCP
               for ($i = 0; $i -lt 90; $i++) {
 
                 Start-Sleep -Seconds 2
@@ -243,7 +333,7 @@ jobs:
                   $logs += Get-Content $err -Raw -ErrorAction SilentlyContinue
                 }
 
-                if ($logs -match 'tcp://([a-zA-Z0-9.-]+):(\d+)') {
+                if ($logs -match 'tcp\://([a-zA-Z0-9.-]+):(\d+)') {
                   $endpoint = "$($Matches[1]):$($Matches[2])"
                   break
                 }
@@ -265,7 +355,7 @@ jobs:
                 Write-Host "       NEW RDP ADDRESS AVAILABLE"
                 Write-Host "########################################"
                 Write-Host "CONNECTION NUMBER: $connectionNumber"
-                Write-Host "ADDRESS:  $endpoint"
+                Write-Host "ADDRESS: $endpoint"
                 Write-Host "USERNAME: Skyro"
                 Write-Host "PASSWORD: $env:RDP_PASSWORD"
                 Write-Host "STATUS: CONNECTED"
@@ -273,10 +363,8 @@ jobs:
                 Write-Host "########################################"
                 Write-Host ""
 
-                # Aviso visible en GitHub Actions
                 Write-Output "::notice title=RDP address updated::New Pinggy address: $endpoint"
 
-                # Crear resumen sin here-string para evitar errores del parser
                 $summaryLines = @(
                   ""
                   "## RDP - Nueva dirección disponible"
@@ -301,7 +389,7 @@ jobs:
                   -Value ($summaryLines -join [Environment]::NewLine) `
                   -Encoding utf8
 
-                # Mantener la conexión hasta que Pinggy la cierre
+                # Mantener la conexion hasta que Pinggy la cierre
                 $process.WaitForExit()
 
                 Write-Host "PINGGY TUNNEL DISCONNECTED."
