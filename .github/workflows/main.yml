@@ -14,14 +14,14 @@ jobs:
 
     steps:
       # ==========================================
-      # DESCARGAR Y PREPARAR GTA V LITE
+      # DESCARGAR GTA V LITE USANDO GOOGLE CHROME
       # ==========================================
       - name: Descargar y preparar GTA V LITE
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $url = "https://gofile.io/d/6c82a57d-9e3e-4b1f-a21d-cb78fff8a2c0"
+          $url = "https://store-na-phx-3.gofile.io/download/web/6c82a57d-9e3e-4b1f-a21d-cb78fff8a2c0/GTA%20V%20LITE%20V13.2%20OptiJuegos.zip"
           $zip = Join-Path $env:TEMP "GTA_V_LITE.zip"
           $gameFolder = "C:\Games\GTA V LITE"
           $desktop = "C:\Users\Public\Desktop"
@@ -31,16 +31,11 @@ jobs:
 
           try {
             Write-Host "================================"
-            Write-Host "PREPARANDO DESCARGA DE GTA V LITE"
+            Write-Host "PREPARANDO GOOGLE CHROME"
             Write-Host "================================"
 
-            Write-Host "Node:"
             node --version
-
-            Write-Host "NPM:"
             npm --version
-
-            Write-Host "INSTALANDO PLAYWRIGHT EN CARPETA FIJA..."
 
             New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
 
@@ -51,179 +46,103 @@ jobs:
             }
 
             if (-not (Test-Path "$modulePath\package.json")) {
-              throw "Playwright no se encuentra en la ruta esperada: $modulePath"
+              throw "No se encontro Playwright."
             }
 
             $env:PLAYWRIGHT_MODULE = $modulePath
-
-            Write-Host "PLAYWRIGHT INSTALADO:"
-            Write-Host $modulePath
-
-            Write-Host "INSTALANDO CHROMIUM..."
-
-            $playwrightCli = Join-Path $modulePath "cli.js"
-
-            if (-not (Test-Path $playwrightCli)) {
-              throw "No se encontro la herramienta CLI de Playwright."
-            }
-
-            node $playwrightCli install chromium
-
-            if ($LASTEXITCODE -ne 0) {
-              throw "No se pudo instalar Chromium."
-            }
+            $env:GTA_ZIP_PATH = $zip
+            $env:GOFILE_URL = $url
 
             $scriptPath = Join-Path $env:RUNNER_TEMP "gofile-download.js"
 
             $nodeScript = @'
           const { chromium } = require(process.env.PLAYWRIGHT_MODULE);
+          const fs = require("fs");
 
           (async () => {
-            const browser = await chromium.launch({
-              headless: true
-            });
-
-            const context = await browser.newContext({
-              acceptDownloads: true
-            });
-
-            const page = await context.newPage();
-
-            page.setDefaultTimeout(30000);
+            let browser;
 
             try {
-              console.log("Abriendo pagina de Gofile...");
+              console.log("Iniciando Google Chrome...");
 
-              await page.goto(
-                "https://gofile.io/d/6c82a57d-9e3e-4b1f-a21d-cb78fff8a2c0",
-                {
-                  waitUntil: "domcontentloaded",
+              browser = await chromium.launch({
+                channel: "chrome",
+                headless: true
+              });
+
+              const context = await browser.newContext({
+                acceptDownloads: true
+              });
+
+              const page = await context.newPage();
+
+              console.log("Preparando captura automatica de descarga...");
+
+              // IMPORTANTE:
+              // El evento se espera ANTES de abrir el enlace.
+              // Gofile puede iniciar la descarga automaticamente
+              // sin mostrar ningun boton.
+
+              const downloadPromise = page.waitForEvent("download", {
+                timeout: 240000
+              });
+
+              console.log("Abriendo enlace original de Gofile:");
+              console.log(process.env.GOFILE_URL);
+
+              try {
+                await page.goto(process.env.GOFILE_URL, {
+                  waitUntil: "commit",
                   timeout: 120000
-                }
-              );
-
-              await page.waitForTimeout(10000);
-
-              console.log("URL actual: " + page.url());
-              console.log("Titulo: " + await page.title());
-
-              console.log("Buscando elementos de descarga...");
-
-              const elements = await page.locator(
-                "button, a, [role='button']"
-              ).evaluateAll(items =>
-                items.map(el => ({
-                  text: (el.innerText || el.textContent || "").trim(),
-                  aria: el.getAttribute("aria-label"),
-                  href: el.getAttribute("href"),
-                  visible: !!(
-                    el.offsetWidth ||
-                    el.offsetHeight ||
-                    el.getClientRects().length
-                  )
-                }))
-              );
-
-              console.log(JSON.stringify(elements, null, 2));
-
-              const candidates = page.locator(
-                "button, a, [role='button']"
-              );
-
-              let download = null;
-
-              for (let i = 0; i < await candidates.count(); i++) {
-                const candidate = candidates.nth(i);
-
-                if (!(await candidate.isVisible().catch(() => false))) {
-                  continue;
-                }
-
-                const text = (
-                  await candidate.innerText().catch(() => "")
-                ).trim();
-
-                const aria = (
-                  await candidate.getAttribute("aria-label")
-                ) || "";
-
-                const href = (
-                  await candidate.getAttribute("href")
-                ) || "";
-
-                const description = `${text} ${aria} ${href}`;
-
-                if (!/download|descargar/i.test(description)) {
-                  continue;
-                }
-
-                console.log("Elemento candidato: " + description);
-
-                try {
-                  const promise = page.waitForEvent("download", {
-                    timeout: 30000
-                  });
-
-                  await candidate.click();
-
-                  download = await promise;
-                  break;
-
-                } catch (error) {
-                  console.log(
-                    "Este elemento no inicio una descarga: " +
-                    error.message
-                  );
-                }
-              }
-
-              if (!download) {
-                console.log("Esperando posibles cambios de pagina...");
-
-                await page.waitForTimeout(5000);
-
-                console.log("URL final: " + page.url());
-
-                await page.screenshot({
-                  path: process.env.TEMP + "\\gofile-error.png",
-                  fullPage: true
                 });
-
-                throw new Error(
-                  "No se pudo detectar una descarga iniciada por Gofile."
+              } catch (navigationError) {
+                console.log(
+                  "La navegacion termino o fue interrumpida por la descarga: " +
+                  navigationError.message
                 );
               }
+
+              console.log("Esperando que Chrome reciba el archivo...");
+
+              const download = await downloadPromise;
+
+              console.log(
+                "Nombre del archivo: " + download.suggestedFilename()
+              );
 
               const failure = await download.failure();
 
               if (failure) {
-                throw new Error("Fallo de descarga: " + failure);
+                throw new Error("Error de descarga: " + failure);
               }
 
-              const target = process.env.GTA_ZIP_PATH;
+              const destination = process.env.GTA_ZIP_PATH;
 
-              await download.saveAs(target);
+              await download.saveAs(destination);
 
-              console.log("Descarga guardada en: " + target);
-              console.log(
-                "Nombre original: " + download.suggestedFilename()
-              );
+              if (!fs.existsSync(destination)) {
+                throw new Error("Chrome no guardo el archivo.");
+              }
+
+              const stats = fs.statSync(destination);
+
+              console.log("DESCARGA COMPLETADA.");
+              console.log("Archivo: " + destination);
+              console.log("Tamano: " + stats.size + " bytes");
+
+              if (stats.size === 0) {
+                throw new Error("El archivo descargado esta vacio.");
+              }
 
             } catch (error) {
-              console.error("ERROR GOFILE:");
+              console.error("ERROR EN GOOGLE CHROME:");
               console.error(error.stack || error);
-
-              try {
-                await page.screenshot({
-                  path: process.env.TEMP + "\\gofile-error.png",
-                  fullPage: true
-                });
-              } catch (_) {}
-
               process.exitCode = 1;
 
             } finally {
-              await browser.close();
+              if (browser) {
+                await browser.close();
+              }
             }
           })();
           '@
@@ -233,18 +152,18 @@ jobs:
               -Value $nodeScript `
               -Encoding utf8
 
-            $env:GTA_ZIP_PATH = $zip
-
-            Write-Host "ABRIENDO GOFILE Y DESCARGANDO..."
+            Write-Host "================================"
+            Write-Host "ABRIENDO ENLACE ORIGINAL EN CHROME"
+            Write-Host "================================"
 
             node $scriptPath
 
             if ($LASTEXITCODE -ne 0) {
-              throw "La automatizacion de Gofile no pudo completar la descarga."
+              throw "Chrome no pudo completar la descarga de Gofile."
             }
 
             if (-not (Test-Path $zip)) {
-              throw "No se encontro el archivo descargado."
+              throw "No se encontro el ZIP descargado."
             }
 
             $size = (Get-Item $zip).Length
@@ -252,10 +171,10 @@ jobs:
             Write-Host "TAMANO DESCARGADO: $size bytes"
 
             if ($size -lt 1000000) {
-              throw "El archivo es demasiado pequeno para ser el juego."
+              throw "El archivo es demasiado pequeno. No parece ser el juego."
             }
 
-            Write-Host "VERIFICANDO ZIP..."
+            Write-Host "VERIFICANDO ESTRUCTURA ZIP..."
 
             Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -315,7 +234,7 @@ jobs:
               throw "No se pudo identificar el ejecutable principal."
             }
 
-            Write-Host "EJECUTABLE: $($exe.FullName)"
+            Write-Host "EJECUTABLE SELECCIONADO: $($exe.FullName)"
 
             New-Item `
               -ItemType Directory `
@@ -335,7 +254,7 @@ jobs:
             Remove-Item $zip -Force
 
             Write-Host "================================"
-            Write-Host "GTA V LITE PREPARADO"
+            Write-Host "GTA V LITE PREPARADO CORRECTAMENTE"
             Write-Host "================================"
             Write-Host "ACCESO DIRECTO: $shortcutPath"
             Write-Host "EL JUEGO NO SE EJECUTO."
