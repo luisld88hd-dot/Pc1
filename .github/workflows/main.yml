@@ -14,335 +14,178 @@ jobs:
 
     steps:
       # ==========================================
-      # 1. COMPROBAR ALMACENAMIENTO
+      # 1. PREPARAR UNIDAD D:
       # ==========================================
-      - name: Check storage on D drive
+      - name: Prepare D Drive Storage
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-
-          Write-Host "================================"
-          Write-Host "CHECKING AVAILABLE STORAGE"
-          Write-Host "================================"
-
-          Get-Volume | Format-Table DriveLetter, FileSystemLabel, Size, SizeRemaining
 
           if (-not (Test-Path "D:\")) {
-            throw "D: is not available on this runner."
+            throw "The D: drive is not available."
           }
 
-          $drive = Get-PSDrive D
+          $drive = Get-PSDrive -Name D
           $freeGB = [math]::Round($drive.Free / 1GB, 2)
 
-          Write-Host "D: FREE SPACE: $freeGB GB"
+          Write-Host "D: free space: $freeGB GB"
 
-          if ($freeGB -lt 65) {
-            throw "Not enough free space on D:. At least 65 GB is required."
-          }
+          $root = "D:\RDP_DATA"
 
-          New-Item -ItemType Directory -Force -Path "D:\GTA V LITE" | Out-Null
-          New-Item -ItemType Directory -Force -Path "D:\GTA_DOWNLOAD" | Out-Null
-
-          "GTA_GAME_DIR=D:\GTA V LITE" | Out-File $env:GITHUB_ENV -Append
-          "GTA_DOWNLOAD_DIR=D:\GTA_DOWNLOAD" | Out-File $env:GITHUB_ENV -Append
-
-      # ==========================================
-      # 2. DESCARGAR GTA V LITE CON CHROME
-      # ==========================================
-      - name: Download GTA V LITE using Chrome
-        shell: pwsh
-        timeout-minutes: 240
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $url = "https://store-na-phx-3.gofile.io/download/web/6c82a57d-9e3e-4b1f-a21d-cb78fff8a2c0/GTA%20V%20LITE%20V13.2%20OptiJuegos.zip"
-          $downloadDir = $env:GTA_DOWNLOAD_DIR
-          $profileDir = Join-Path $env:RUNNER_TEMP "ChromeGTAProfile"
-
-          New-Item -ItemType Directory -Force -Path $downloadDir, $profileDir | Out-Null
-
-          $chromeCandidates = @(
-            "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe",
-            "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
-            "${env:LOCALAPPDATA}\Google\Chrome\Application\chrome.exe"
+          $folders = @(
+            "$root\Downloads",
+            "$root\Temp",
+            "$root\SSH",
+            "$root\Logs",
+            "$root\PeaZip"
           )
 
-          $chrome = $chromeCandidates |
-            Where-Object { $_ -and (Test-Path $_) } |
-            Select-Object -First 1
-
-          if (-not $chrome) {
-            throw "Google Chrome was not found."
+          foreach ($folder in $folders) {
+            New-Item -ItemType Directory -Path $folder -Force | Out-Null
           }
 
-          $defaultProfile = Join-Path $profileDir "Default"
-          New-Item -ItemType Directory -Force -Path $defaultProfile | Out-Null
+          # Configurar temporales en D:
+          "TEMP=$root\Temp" | Out-File $env:GITHUB_ENV -Append
+          "TMP=$root\Temp" | Out-File $env:GITHUB_ENV -Append
 
-          $preferences = @{
-            download = @{
-              default_directory = $downloadDir
-              prompt_for_download = $false
-              directory_upgrade = $true
-            }
-            profile = @{
-              default_content_setting_values = @{
-                automatic_downloads = 1
-              }
-            }
-          } | ConvertTo-Json -Depth 10
+          # Política de descargas de Chrome
+          $chromePolicy = "HKLM:\SOFTWARE\Policies\Google\Chrome"
 
-          $preferences | Set-Content (Join-Path $defaultProfile "Preferences") -Encoding UTF8
+          New-Item -Path $chromePolicy -Force | Out-Null
 
-          Write-Host "================================"
-          Write-Host "STARTING GTA V LITE DOWNLOAD"
-          Write-Host "================================"
-          Write-Host "Chrome: $chrome"
-          Write-Host "Destination: $downloadDir"
-          Write-Host "Expected size: 43.9 GB"
+          Set-ItemProperty -Path $chromePolicy `
+            -Name "DownloadDirectory" `
+            -Value "$root\Downloads"
 
-          $chromeArgs = @(
-            "--headless=new",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-extensions",
-            "--disable-features=DownloadBubble",
-            "--user-data-dir=$profileDir",
-            "--enable-logging",
-            "--v=1",
-            $url
-          )
+          Set-ItemProperty -Path $chromePolicy `
+            -Name "PromptForDownloadLocation" `
+            -Value 0 -Type DWord
 
-          $browser = Start-Process -FilePath $chrome -ArgumentList $chromeArgs -PassThru
+          # Política de descargas de Edge
+          $edgePolicy = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"
 
-          $startTime = Get-Date
-          $lastBytes = 0
-          $lastTime = Get-Date
-          $lastReport = Get-Date
-          $completedFile = $null
-          $lastFileState = ""
+          New-Item -Path $edgePolicy -Force | Out-Null
 
-          while (((Get-Date) - $startTime).TotalMinutes -lt 240) {
-            Start-Sleep -Seconds 5
+          Set-ItemProperty -Path $edgePolicy `
+            -Name "DownloadDirectory" `
+            -Value "$root\Downloads"
 
-            $files = @(
-              Get-ChildItem -LiteralPath $downloadDir -File -Force -ErrorAction SilentlyContinue
-            )
-
-            $partial = $files |
-              Where-Object { $_.Name -like "*.crdownload" } |
-              Sort-Object LastWriteTime -Descending |
-              Select-Object -First 1
-
-            $zip = $files |
-              Where-Object { $_.Extension -eq ".zip" } |
-              Sort-Object LastWriteTime -Descending |
-              Select-Object -First 1
-
-            if ($zip -and -not $partial -and $zip.Length -gt 1GB) {
-              $completedFile = $zip.FullName
-              break
-            }
-
-            $currentBytes = 0
-
-            if ($partial) {
-              $currentBytes = $partial.Length
-            } elseif ($zip) {
-              $currentBytes = $zip.Length
-            }
-
-            $now = Get-Date
-            $elapsed = ($now - $lastTime).TotalSeconds
-
-            if (($now - $lastReport).TotalSeconds -ge 10) {
-              $downloadedGB = [math]::Round($currentBytes / 1GB, 3)
-              $percent = [math]::Round(($currentBytes / 43.9GB) * 100, 2)
-
-              $speed = 0
-
-              if ($elapsed -gt 0) {
-                $speed = [math]::Max(0, ($currentBytes - $lastBytes) / $elapsed)
-              }
-
-              $speedMB = [math]::Round($speed / 1MB, 2)
-              $eta = "Calculating..."
-
-              if ($speed -gt 0) {
-                $remaining = [math]::Max(0, 43.9GB - $currentBytes)
-                $eta = [TimeSpan]::FromSeconds($remaining / $speed).ToString("hh\:mm\:ss")
-              }
-
-              Write-Host "DOWNLOAD: $downloadedGB / 43.9 GB ($percent%) | SPEED: $speedMB MB/s | ETA: $eta"
-
-              if ($currentBytes -eq 0) {
-                $state = ($files | ForEach-Object {
-                  "$($_.Name) ($($_.Length) bytes)"
-                }) -join "; "
-
-                if ($state -ne $lastFileState) {
-                  Write-Host "DOWNLOAD FOLDER CONTENTS: $state"
-                  $lastFileState = $state
-                }
-
-                if ($browser.HasExited) {
-                  Write-Host "Chrome process exited. Checking for downloaded files..."
-                }
-              }
-
-              $lastBytes = $currentBytes
-              $lastTime = $now
-              $lastReport = $now
-            }
-          }
-
-          if (-not $completedFile) {
-            Write-Host "================================"
-            Write-Host "DOWNLOAD DIAGNOSTICS"
-            Write-Host "================================"
-
-            Get-ChildItem -LiteralPath $downloadDir -Force -ErrorAction SilentlyContinue |
-              Select-Object Name, Length, LastWriteTime |
-              Format-Table -AutoSize
-
-            $chromeLog = Join-Path $profileDir "chrome_debug.log"
-
-            if (Test-Path $chromeLog) {
-              Write-Host "Recent Chrome log:"
-              Get-Content $chromeLog -Tail 40
-            }
-
-            throw "Gofile download was not completed. Check Chrome diagnostics above."
-          }
+          Set-ItemProperty -Path $edgePolicy `
+            -Name "PromptForDownloadLocation" `
+            -Value 0 -Type DWord
 
           Write-Host "================================"
-          Write-Host "DOWNLOAD COMPLETED"
+          Write-Host "D DRIVE STORAGE READY"
+          Write-Host "FREE SPACE: $freeGB GB"
+          Write-Host "DOWNLOADS: $root\Downloads"
           Write-Host "================================"
-          Write-Host "File: $completedFile"
-          Write-Host "Size: $([math]::Round((Get-Item $completedFile).Length / 1GB, 2)) GB"
-
-          "GTA_ZIP_PATH=$completedFile" | Out-File $env:GITHUB_ENV -Append
-
-          if ($browser -and -not $browser.HasExited) {
-            Stop-Process -Id $browser.Id -Force -ErrorAction SilentlyContinue
-          }
 
       # ==========================================
-      # 3. EXTRAER GTA V LITE
+      # 2. DESCARGAR E INSTALAR PEAZIP
       # ==========================================
-      - name: Extract GTA V LITE
-        shell: pwsh
-        timeout-minutes: 90
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $archive = $env:GTA_ZIP_PATH
-          $destination = $env:GTA_GAME_DIR
-
-          if (-not (Test-Path -LiteralPath $archive)) {
-            throw "GTA V LITE ZIP file was not found."
-          }
-
-          Write-Host "================================"
-          Write-Host "EXTRACTING GTA V LITE"
-          Write-Host "================================"
-          Write-Host "Archive: $archive"
-          Write-Host "Destination: $destination"
-
-          $sevenZipCandidates = @(
-            "${env:ProgramFiles}\7-Zip\7z.exe",
-            "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
-          )
-
-          $sevenZip = $sevenZipCandidates |
-            Where-Object { $_ -and (Test-Path $_) } |
-            Select-Object -First 1
-
-          if (-not $sevenZip) {
-            $command = Get-Command 7z.exe -ErrorAction SilentlyContinue
-            if ($command) {
-              $sevenZip = $command.Source
-            }
-          }
-
-          if ($sevenZip) {
-            & $sevenZip x $archive "-o$destination" -y -bsp1
-
-            if ($LASTEXITCODE -ne 0) {
-              throw "7-Zip extraction failed with exit code $LASTEXITCODE."
-            }
-          } else {
-            Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
-          }
-
-          Write-Host "EXTRACTION COMPLETED"
-
-          $gameExe = Get-ChildItem -LiteralPath $destination -Filter "GTA5.exe" -File -Recurse -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-
-          if (-not $gameExe) {
-            $gameExe = Get-ChildItem -LiteralPath $destination -Filter "PlayGTAV.exe" -File -Recurse -ErrorAction SilentlyContinue |
-              Select-Object -First 1
-          }
-
-          if (-not $gameExe) {
-            throw "GTA5.exe or PlayGTAV.exe was not found after extraction."
-          }
-
-          Write-Host "GAME EXECUTABLE: $($gameExe.FullName)"
-          "GTA_GAME_EXE=$($gameExe.FullName)" | Out-File $env:GITHUB_ENV -Append
-
-      # ==========================================
-      # 4. CREAR ACCESO DIRECTO
-      # ==========================================
-      - name: Create GTA V LITE desktop shortcut
+      - name: Download and Install PeaZip
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $gameExe = $env:GTA_GAME_EXE
+          $version = "11.4.0"
 
-          if (-not $gameExe -or -not (Test-Path -LiteralPath $gameExe)) {
-            throw "Game executable not found."
+          $url = "https://github.com/peazip/PeaZip/releases/download/$version/peazip-$version.WIN64.exe"
+
+          $installer = "D:\RDP_DATA\Downloads\peazip-$version.WIN64.exe"
+
+          $installDir = "D:\RDP_DATA\PeaZip"
+
+          $expectedHash = "7C7E70F4BB64B0F8E6F088C33BB14D7791D9A7C1A762D062F3BFEC1BBB8AC9D3"
+
+          Write-Host "Downloading official PeaZip installer..."
+
+          Invoke-WebRequest `
+            -Uri $url `
+            -OutFile $installer `
+            -UseBasicParsing
+
+          if (-not (Test-Path $installer)) {
+            throw "PeaZip installer was not downloaded."
           }
 
-          $desktop = "C:\Users\Public\Desktop"
-          New-Item -ItemType Directory -Force -Path $desktop | Out-Null
+          $actualHash = (Get-FileHash $installer -Algorithm SHA256).Hash
 
-          $shortcutPath = Join-Path $desktop "GTA V LITE.lnk"
+          if ($actualHash -ne $expectedHash) {
+            throw "PeaZip SHA256 verification failed."
+          }
 
-          $shell = New-Object -ComObject WScript.Shell
-          $shortcut = $shell.CreateShortcut($shortcutPath)
+          Write-Host "PeaZip SHA256 verified successfully."
 
-          $shortcut.TargetPath = $gameExe
-          $shortcut.WorkingDirectory = Split-Path -Parent $gameExe
-          $shortcut.Description = "GTA V LITE"
-          $shortcut.Save()
+          New-Item -ItemType Directory `
+            -Path $installDir -Force | Out-Null
 
-          Write-Host "Desktop shortcut created."
-          Write-Host "Game will NOT be launched automatically."
+          Write-Host "Installing PeaZip into D:..."
+
+          $arguments = @(
+            "/VERYSILENT"
+            "/SUPPRESSMSGBOXES"
+            "/NORESTART"
+            "/SP-"
+            "/DIR=$installDir"
+          )
+
+          $process = Start-Process `
+            -FilePath $installer `
+            -ArgumentList $arguments `
+            -Wait `
+            -PassThru
+
+          if ($process.ExitCode -ne 0) {
+            throw "PeaZip installation failed. Exit code: $($process.ExitCode)"
+          }
+
+          $peaExe = Get-ChildItem `
+            -Path $installDir `
+            -Filter "peazip.exe" `
+            -Recurse `
+            -File |
+            Select-Object -First 1
+
+          if (-not $peaExe) {
+            throw "PeaZip executable was not found after installation."
+          }
+
+          Write-Host "================================"
+          Write-Host "PEAZIP INSTALLED SUCCESSFULLY"
+          Write-Host "EXECUTABLE: $($peaExe.FullName)"
+          Write-Host "INSTALL LOCATION: D:\RDP_DATA\PeaZip"
+          Write-Host "================================"
 
       # ==========================================
-      # 5. CONFIGURAR RDP
+      # 3. CONFIGURAR RDP
       # ==========================================
       - name: Configure Windows RDP
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' -Value 0
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' -Value 1
 
           Set-Service -Name TermService -StartupType Automatic
           Restart-Service -Name TermService -Force
 
           netsh advfirewall firewall delete rule name="RDP-Pinggy"
-          netsh advfirewall firewall add rule name="RDP-Pinggy" dir=in action=allow protocol=TCP localport=3389
+
+          netsh advfirewall firewall add rule `
+            name="RDP-Pinggy" `
+            dir=in action=allow protocol=TCP localport=3389
 
           Write-Host "RDP configured."
 
       # ==========================================
-      # 6. CREAR USUARIO RDP
+      # 4. CREAR USUARIO Y CONTRASEÑA
       # ==========================================
       - name: Create RDP User and Password
         shell: pwsh
@@ -372,11 +215,21 @@ jobs:
           if (Get-LocalUser -Name "Skyro" -ErrorAction SilentlyContinue) {
             Set-LocalUser -Name "Skyro" -Password $securePass
           } else {
-            New-LocalUser -Name "Skyro" -Password $securePass -AccountNeverExpires
+            New-LocalUser `
+              -Name "Skyro" `
+              -Password $securePass `
+              -AccountNeverExpires
           }
 
-          Add-LocalGroupMember -Group "Administrators" -Member "Skyro" -ErrorAction SilentlyContinue
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Skyro" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember `
+            -Group "Administrators" `
+            -Member "Skyro" `
+            -ErrorAction SilentlyContinue
+
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member "Skyro" `
+            -ErrorAction SilentlyContinue
 
           "RDP_PASSWORD=$password" | Out-File $env:GITHUB_ENV -Append
 
@@ -388,7 +241,7 @@ jobs:
           Write-Host "================================"
 
       # ==========================================
-      # 7. VERIFICAR RDP
+      # 5. COMPROBAR RDP
       # ==========================================
       - name: Verify RDP Service
         shell: pwsh
@@ -396,7 +249,10 @@ jobs:
           $ready = $false
 
           for ($i = 0; $i -lt 30; $i++) {
-            $test = Test-NetConnection -ComputerName 127.0.0.1 -Port 3389 -WarningAction SilentlyContinue
+            $test = Test-NetConnection `
+              -ComputerName 127.0.0.1 `
+              -Port 3389 `
+              -WarningAction SilentlyContinue
 
             if ($test.TcpTestSucceeded) {
               $ready = $true
@@ -413,7 +269,7 @@ jobs:
           Write-Host "RDP port 3389 is ready."
 
       # ==========================================
-      # 8. COMPROBAR OPENSSH
+      # 6. COMPROBAR OPENSSH
       # ==========================================
       - name: Check OpenSSH Client
         shell: pwsh
@@ -423,7 +279,10 @@ jobs:
           $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
 
           if (-not $ssh) {
-            Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0
+            Add-WindowsCapability `
+              -Online `
+              -Name OpenSSH.Client~~~~0.0.1.0
+
             $ssh = Get-Command ssh.exe -ErrorAction Stop
           }
 
@@ -433,7 +292,7 @@ jobs:
           Write-Host "SSH Keygen: $($sshKeygen.Source)"
 
       # ==========================================
-      # 9. GENERAR CLAVE SSH
+      # 7. GENERAR CLAVE SSH EN D:
       # ==========================================
       - name: Generate Passwordless SSH Key
         shell: pwsh
@@ -441,13 +300,19 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $sshKeygen = (Get-Command ssh-keygen.exe -ErrorAction Stop).Source
-          $keyPath = Join-Path $env:RUNNER_TEMP "pinggy_ed25519"
+          $keyPath = "D:\RDP_DATA\SSH\pinggy_ed25519"
 
-          Remove-Item $keyPath, "$keyPath.pub" -Force -ErrorAction SilentlyContinue
+          Remove-Item $keyPath, "$keyPath.pub" `
+            -Force -ErrorAction SilentlyContinue
 
           $emptyPassphrase = [string]::Empty
 
-          & $sshKeygen -q -t ed25519 -N $emptyPassphrase -f $keyPath -C "github-actions-pinggy"
+          & $sshKeygen `
+            -q `
+            -t ed25519 `
+            -N $emptyPassphrase `
+            -f $keyPath `
+            -C "github-actions-pinggy"
 
           if ($LASTEXITCODE -ne 0) {
             throw "SSH key generation failed."
@@ -460,7 +325,7 @@ jobs:
           Write-Host "Passwordless SSH key created successfully."
 
       # ==========================================
-      # 10. PINGGY TCP TUNNEL AUTO RECONNECT
+      # 8. PINGGY TCP TUNNEL AUTO RECONNECT
       # ==========================================
       - name: Pinggy TCP Tunnel Auto Reconnect
         shell: pwsh
@@ -468,14 +333,14 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
-          $keyPath = Join-Path $env:RUNNER_TEMP "pinggy_ed25519"
+          $keyPath = "D:\RDP_DATA\SSH\pinggy_ed25519"
 
           if (-not (Test-Path $keyPath)) {
             throw "SSH private key not found."
           }
 
-          $out = Join-Path $env:TEMP "pinggy-out.txt"
-          $err = Join-Path $env:TEMP "pinggy-err.txt"
+          $out = "D:\RDP_DATA\Logs\pinggy-out.txt"
+          $err = "D:\RDP_DATA\Logs\pinggy-err.txt"
 
           $delay = 15
           $maxDelay = 300
@@ -483,6 +348,7 @@ jobs:
           $connectionNumber = 0
 
           while ($true) {
+
             $attempt++
 
             Write-Host ""
@@ -491,14 +357,19 @@ jobs:
             Write-Host "ATTEMPT: $attempt"
             Write-Host "================================"
 
-            Remove-Item $out, $err -Force -ErrorAction SilentlyContinue
+            Remove-Item $out, $err `
+              -Force -ErrorAction SilentlyContinue
 
             $process = $null
             $endpoint = $null
 
             try {
+
               $sshArgs = @(
-                "-v", "-T", "-p", "443", "-i", $keyPath,
+                "-v",
+                "-T",
+                "-p", "443",
+                "-i", $keyPath,
                 "-o", "IdentitiesOnly=yes",
                 "-o", "PreferredAuthentications=publickey",
                 "-o", "BatchMode=yes",
@@ -511,9 +382,17 @@ jobs:
                 "tcp@free.pinggy.io"
               )
 
-              $process = Start-Process -FilePath $ssh -ArgumentList $sshArgs -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -WindowStyle Hidden
+              $process = Start-Process `
+                -FilePath $ssh `
+                -ArgumentList $sshArgs `
+                -RedirectStandardOutput $out `
+                -RedirectStandardError $err `
+                -PassThru `
+                -WindowStyle Hidden
 
+              # Esperar hasta 180 segundos por la dirección TCP
               for ($i = 0; $i -lt 90; $i++) {
+
                 Start-Sleep -Seconds 2
 
                 $logs = ""
@@ -526,7 +405,7 @@ jobs:
                   $logs += Get-Content $err -Raw -ErrorAction SilentlyContinue
                 }
 
-                if ($logs -match 'tcp\://([a-zA-Z0-9.-]+):(\d+)') {
+                if ($logs -match 'tcp://([a-zA-Z0-9.-]+):(\d+)') {
                   $endpoint = "$($Matches[1]):$($Matches[2])"
                   break
                 }
@@ -537,8 +416,10 @@ jobs:
               }
 
               if ($endpoint) {
+
                 $connectionNumber++
                 $delay = 15
+
                 $now = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
                 Write-Host ""
@@ -562,11 +443,11 @@ jobs:
                   ""
                   "**Conexión:** $connectionNumber"
                   ""
-                  "**Dirección:** ``$endpoint``"
+                  '**Dirección:** `' + $endpoint + '`'
                   ""
-                  "**Usuario:** ``Skyro``"
+                  '**Usuario:** `Skyro`'
                   ""
-                  "**Contraseña:** ``$env:RDP_PASSWORD``"
+                  '**Contraseña:** `' + $env:RDP_PASSWORD + '`'
                   ""
                   "**Estado:** CONNECTED"
                   ""
@@ -575,12 +456,18 @@ jobs:
                   "---"
                 )
 
-                Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summaryLines -join [Environment]::NewLine) -Encoding utf8
+                Add-Content `
+                  -LiteralPath $env:GITHUB_STEP_SUMMARY `
+                  -Value ($summaryLines -join [Environment]::NewLine) `
+                  -Encoding utf8
 
+                # Mantener la conexión hasta que Pinggy la cierre
                 $process.WaitForExit()
 
                 Write-Host "PINGGY TUNNEL DISCONNECTED."
+
               } else {
+
                 Write-Host "Pinggy did not provide a TCP address."
 
                 if (Test-Path $out) {
@@ -597,7 +484,9 @@ jobs:
                   Stop-Process -Id $process.Id -Force
                 }
               }
+
             } catch {
+
               Write-Host "Tunnel error: $($_.Exception.Message)"
 
               if ($process -and -not $process.HasExited) {
@@ -612,5 +501,7 @@ jobs:
             Write-Host "================================"
 
             Start-Sleep -Seconds $delay
+
+            # Espera progresiva: 15, 30, 60, 120, 240, 300 segundos
             $delay = [Math]::Min($delay * 2, $maxDelay)
           }
