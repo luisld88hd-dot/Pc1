@@ -1,0 +1,347 @@
+
+name: RDP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Configure Windows RDP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' -Value 0
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' -Value 1
+
+          Set-Service -Name TermService -StartupType Automatic
+          Restart-Service -Name TermService -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Pinggy"
+
+          netsh advfirewall firewall add rule `
+            name="RDP-Pinggy" `
+            dir=in action=allow protocol=TCP localport=3389
+
+          Write-Host "RDP configured."
+
+      - name: Create RDP User and Password
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $upper = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+          $lower = "abcdefghijkmnopqrstuvwxyz"
+          $numbers = "23456789"
+          $special = "!@#$%&*"
+          $all = $upper + $lower + $numbers + $special
+
+          $passwordChars = @(
+            $upper[[System.Security.Cryptography.RandomNumberGenerator]::GetInt32($upper.Length)]
+            $lower[[System.Security.Cryptography.RandomNumberGenerator]::GetInt32($lower.Length)]
+            $numbers[[System.Security.Cryptography.RandomNumberGenerator]::GetInt32($numbers.Length)]
+            $special[[System.Security.Cryptography.RandomNumberGenerator]::GetInt32($special.Length)]
+          )
+
+          for ($i = 0; $i -lt 20; $i++) {
+            $passwordChars += $all[[System.Security.Cryptography.RandomNumberGenerator]::GetInt32($all.Length)]
+          }
+
+          $password = -join ($passwordChars | Sort-Object { Get-Random })
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          if (Get-LocalUser -Name "Skyro" -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name "Skyro" -Password $securePass
+          } else {
+            New-LocalUser `
+              -Name "Skyro" `
+              -Password $securePass `
+              -AccountNeverExpires
+          }
+
+          Add-LocalGroupMember `
+            -Group "Administrators" `
+            -Member "Skyro" `
+            -ErrorAction SilentlyContinue
+
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member "Skyro" `
+            -ErrorAction SilentlyContinue
+
+          "RDP_PASSWORD=$password" | Out-File $env:GITHUB_ENV -Append
+
+          Write-Host ""
+          Write-Host "================================"
+          Write-Host "RDP USER CREATED"
+          Write-Host "USERNAME: Skyro"
+          Write-Host "PASSWORD: $password"
+          Write-Host "================================"
+
+      - name: Verify RDP Service
+        shell: pwsh
+        run: |
+          $ready = $false
+
+          for ($i = 0; $i -lt 30; $i++) {
+            $test = Test-NetConnection `
+              -ComputerName 127.0.0.1 `
+              -Port 3389 `
+              -WarningAction SilentlyContinue
+
+            if ($test.TcpTestSucceeded) {
+              $ready = $true
+              break
+            }
+
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $ready) {
+            throw "RDP port 3389 is not listening."
+          }
+
+          Write-Host "RDP port 3389 is ready."
+
+      - name: Check OpenSSH Client
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
+
+          if (-not $ssh) {
+            Add-WindowsCapability `
+              -Online `
+              -Name OpenSSH.Client~~~~0.0.1.0
+
+            $ssh = Get-Command ssh.exe -ErrorAction Stop
+          }
+
+          $sshKeygen = Get-Command ssh-keygen.exe -ErrorAction Stop
+
+          Write-Host "OpenSSH: $($ssh.Source)"
+          Write-Host "SSH Keygen: $($sshKeygen.Source)"
+
+      - name: Generate Passwordless SSH Key
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $sshKeygen = (Get-Command ssh-keygen.exe -ErrorAction Stop).Source
+          $keyPath = Join-Path $env:RUNNER_TEMP "pinggy_ed25519"
+
+          Remove-Item $keyPath, "$keyPath.pub" `
+            -Force -ErrorAction SilentlyContinue
+
+          $emptyPassphrase = [string]::Empty
+
+          & $sshKeygen `
+            -q `
+            -t ed25519 `
+            -N $emptyPassphrase `
+            -f $keyPath `
+            -C "github-actions-pinggy"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "SSH key generation failed."
+          }
+
+          if (-not (Test-Path $keyPath) -or -not (Test-Path "$keyPath.pub")) {
+            throw "SSH key files were not created."
+          }
+
+          Write-Host "Passwordless SSH key created successfully."
+
+      - name: Pinggy TCP Tunnel Auto Reconnect
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
+          $keyPath = Join-Path $env:RUNNER_TEMP "pinggy_ed25519"
+
+          if (-not (Test-Path $keyPath)) {
+            throw "SSH private key not found."
+          }
+
+          $out = Join-Path $env:TEMP "pinggy-out.txt"
+          $err = Join-Path $env:TEMP "pinggy-err.txt"
+
+          $delay = 15
+          $maxDelay = 300
+          $attempt = 0
+          $connectionNumber = 0
+
+          while ($true) {
+
+            $attempt++
+
+            Write-Host ""
+            Write-Host "================================"
+            Write-Host "STARTING PINGGY TCP TUNNEL"
+            Write-Host "ATTEMPT: $attempt"
+            Write-Host "================================"
+
+            Remove-Item $out, $err `
+              -Force -ErrorAction SilentlyContinue
+
+            $process = $null
+            $endpoint = $null
+
+            try {
+
+              $sshArgs = @(
+                "-v",
+                "-T",
+                "-p", "443",
+                "-i", $keyPath,
+                "-o", "IdentitiesOnly=yes",
+                "-o", "PreferredAuthentications=publickey",
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=30",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "ExitOnForwardFailure=yes",
+                "-R0:127.0.0.1:3389",
+                "tcp@free.pinggy.io"
+              )
+
+              $process = Start-Process `
+                -FilePath $ssh `
+                -ArgumentList $sshArgs `
+                -RedirectStandardOutput $out `
+                -RedirectStandardError $err `
+                -PassThru `
+                -WindowStyle Hidden
+
+              # Esperar hasta 180 segundos por la dirección TCP
+              for ($i = 0; $i -lt 90; $i++) {
+
+                Start-Sleep -Seconds 2
+
+                $logs = ""
+
+                if (Test-Path $out) {
+                  $logs += Get-Content $out -Raw -ErrorAction SilentlyContinue
+                }
+
+                if (Test-Path $err) {
+                  $logs += Get-Content $err -Raw -ErrorAction SilentlyContinue
+                }
+
+                if ($logs -match 'tcp://([a-zA-Z0-9.-]+):(\d+)') {
+                  $endpoint = "$($Matches[1]):$($Matches[2])"
+                  break
+                }
+
+                if ($process.HasExited) {
+                  break
+                }
+              }
+
+              if ($endpoint) {
+
+                $connectionNumber++
+                $delay = 15
+
+                $now = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+
+                Write-Host ""
+                Write-Host "########################################"
+                Write-Host "       NEW RDP ADDRESS AVAILABLE"
+                Write-Host "########################################"
+                Write-Host "CONNECTION NUMBER: $connectionNumber"
+                Write-Host "ADDRESS:  $endpoint"
+                Write-Host "USERNAME: Skyro"
+                Write-Host "PASSWORD: $env:RDP_PASSWORD"
+                Write-Host "STATUS: CONNECTED"
+                Write-Host "TIME: $now"
+                Write-Host "########################################"
+                Write-Host ""
+
+                # Aviso visible en GitHub Actions
+                Write-Output "::notice title=RDP address updated::New Pinggy address: $endpoint"
+
+                # Crear resumen sin here-string para evitar errores del parser
+                $summaryLines = @(
+                  ""
+                  "## RDP - Nueva dirección disponible"
+                  ""
+                  "**Conexión:** $connectionNumber"
+                  ""
+                  '**Dirección:** `' + $endpoint + '`'
+                  ""
+                  '**Usuario:** `Skyro`'
+                  ""
+                  '**Contraseña:** `' + $env:RDP_PASSWORD + '`'
+                  ""
+                  "**Estado:** CONNECTED"
+                  ""
+                  "**Hora:** $now"
+                  ""
+                  "---"
+                )
+
+                Add-Content `
+                  -LiteralPath $env:GITHUB_STEP_SUMMARY `
+                  -Value ($summaryLines -join [Environment]::NewLine) `
+                  -Encoding utf8
+
+                # Mantener la conexión hasta que Pinggy la cierre
+                $process.WaitForExit()
+
+                Write-Host "PINGGY TUNNEL DISCONNECTED."
+
+              } else {
+
+                Write-Host "Pinggy did not provide a TCP address."
+
+                if (Test-Path $out) {
+                  Write-Host "----- PINGGY OUTPUT -----"
+                  Get-Content $out
+                }
+
+                if (Test-Path $err) {
+                  Write-Host "----- SSH OUTPUT -----"
+                  Get-Content $err
+                }
+
+                if ($process -and -not $process.HasExited) {
+                  Stop-Process -Id $process.Id -Force
+                }
+              }
+
+            } catch {
+
+              Write-Host "Tunnel error: $($_.Exception.Message)"
+
+              if ($process -and -not $process.HasExited) {
+                Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+              }
+            }
+
+            Write-Host ""
+            Write-Host "================================"
+            Write-Host "RECONNECTION WAIT"
+            Write-Host "Next attempt in $delay seconds."
+            Write-Host "================================"
+
+            Start-Sleep -Seconds $delay
+
+            # Espera progresiva: 15, 30, 60, 120, 240, 300 segundos
+            $delay = [Math]::Min($delay * 2, $maxDelay)
+          }
