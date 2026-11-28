@@ -21,70 +21,131 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          $url = "https://store-na-phx-3.gofile.io/download/web/6c82a57d-9e3e-4b1f-a21d-cb78fff8a2c0/GTA%20V%20LITE%20V13.2%20OptiJuegos.zip"
+          try {
+            $url = "https://store-na-phx-3.gofile.io/download/web/6c82a57d-9e3e-4b1f-a21d-cb78fff8a2c0/GTA%20V%20LITE%20V13.2%20OptiJuegos.zip"
 
-          $zip = Join-Path $env:TEMP "GTA_V_LITE.zip"
-          $gameFolder = "C:\Games\GTA V LITE"
-          $publicDesktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
+            $zip = Join-Path $env:TEMP "GTA_V_LITE.zip"
+            $gameFolder = "C:\Games\GTA V LITE"
+            $desktop = "C:\Users\Public\Desktop"
 
-          Write-Host "================================"
-          Write-Host "DESCARGANDO GTA V LITE"
-          Write-Host "================================"
+            Write-Host "================================"
+            Write-Host "DESCARGANDO GTA V LITE"
+            Write-Host "================================"
 
-          Invoke-WebRequest -Uri $url -OutFile $zip
+            Invoke-WebRequest -Uri $url -OutFile $zip
 
-          if (-not (Test-Path $zip) -or (Get-Item $zip).Length -eq 0) {
-            throw "La descarga del ZIP fallo o el archivo esta vacio."
-          }
-
-          Write-Host "Descarga completada."
-          Write-Host "Extrayendo archivos..."
-
-          New-Item -ItemType Directory -Path $gameFolder -Force | Out-Null
-
-          Expand-Archive -Path $zip -DestinationPath $gameFolder -Force
-
-          Write-Host "Buscando ejecutable principal..."
-
-          $exe = Get-ChildItem -Path $gameFolder -Filter "*.exe" -File -Recurse |
-            Where-Object {
-              $_.Name -in @("GTA5.exe", "PlayGTAV.exe")
-            } |
-            Select-Object -First 1
-
-          if (-not $exe) {
-            $candidates = @(Get-ChildItem -Path $gameFolder -Filter "*.exe" -File -Recurse)
-
-            if ($candidates.Count -eq 1) {
-              $exe = $candidates[0]
-            } else {
-              Write-Host "Ejecutables encontrados:"
-              $candidates | ForEach-Object {
-                Write-Host $_.FullName
-              }
-
-              throw "No se pudo identificar automaticamente el ejecutable principal."
+            if (-not (Test-Path $zip)) {
+              throw "No se encontro el archivo ZIP."
             }
+
+            $size = (Get-Item $zip).Length
+            Write-Host "Tamano descargado: $size bytes"
+
+            if ($size -eq 0) {
+              throw "El archivo descargado esta vacio."
+            }
+
+            Write-Host "COMPROBANDO ARCHIVO ZIP..."
+
+            $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+
+            try {
+              Write-Host "Entradas encontradas: $($archive.Entries.Count)"
+
+              if ($archive.Entries.Count -eq 0) {
+                throw "El ZIP no contiene archivos."
+              }
+            }
+            finally {
+              $archive.Dispose()
+            }
+
+            Write-Host "EXTRAYENDO ARCHIVOS..."
+
+            New-Item -ItemType Directory -Path $gameFolder -Force | Out-Null
+
+            Expand-Archive `
+              -LiteralPath $zip `
+              -DestinationPath $gameFolder `
+              -Force
+
+            Write-Host "EXTRACCION COMPLETADA."
+
+            Write-Host "BUSCANDO EJECUTABLES..."
+
+            $executables = @(
+              Get-ChildItem `
+                -LiteralPath $gameFolder `
+                -Filter "*.exe" `
+                -File `
+                -Recurse
+            )
+
+            if ($executables.Count -eq 0) {
+              throw "No se encontraron ejecutables EXE dentro del ZIP."
+            }
+
+            Write-Host "EJECUTABLES ENCONTRADOS:"
+
+            foreach ($item in $executables) {
+              Write-Host "$($item.FullName)"
+            }
+
+            $exe = $executables |
+              Where-Object {
+                $_.Name -in @("GTA5.exe", "PlayGTAV.exe")
+              } |
+              Select-Object -First 1
+
+            if (-not $exe -and $executables.Count -eq 1) {
+              $exe = $executables[0]
+            }
+
+            if (-not $exe) {
+              throw "Hay varios ejecutables y no se pudo identificar el principal."
+            }
+
+            Write-Host "EJECUTABLE SELECCIONADO:"
+            Write-Host $exe.FullName
+
+            Write-Host "CREANDO ACCESO DIRECTO..."
+
+            New-Item `
+              -ItemType Directory `
+              -Path $desktop `
+              -Force | Out-Null
+
+            $shortcutPath = Join-Path $desktop "GTA V LITE.lnk"
+
+            $shell = New-Object -ComObject WScript.Shell
+            $shortcut = $shell.CreateShortcut($shortcutPath)
+
+            $shortcut.TargetPath = $exe.FullName
+            $shortcut.WorkingDirectory = $exe.DirectoryName
+            $shortcut.Description = "GTA V LITE V13.2 OptiJuegos"
+            $shortcut.Save()
+
+            if (-not (Test-Path $shortcutPath)) {
+              throw "No se pudo crear el acceso directo."
+            }
+
+            Remove-Item $zip -Force
+
+            Write-Host "================================"
+            Write-Host "GTA V LITE PREPARADO CORRECTAMENTE"
+            Write-Host "================================"
+            Write-Host "EJECUTABLE: $($exe.FullName)"
+            Write-Host "ACCESO DIRECTO: $shortcutPath"
           }
-
-          Write-Host "Ejecutable: $($exe.FullName)"
-
-          $shortcutPath = Join-Path $publicDesktop "GTA V LITE.lnk"
-
-          $shell = New-Object -ComObject WScript.Shell
-          $shortcut = $shell.CreateShortcut($shortcutPath)
-
-          $shortcut.TargetPath = $exe.FullName
-          $shortcut.WorkingDirectory = $exe.DirectoryName
-          $shortcut.Description = "GTA V LITE V13.2 OptiJuegos"
-          $shortcut.Save()
-
-          Remove-Item $zip -Force
-
-          Write-Host "================================"
-          Write-Host "GTA V LITE PREPARADO"
-          Write-Host "Acceso directo: $shortcutPath"
-          Write-Host "================================"
+          catch {
+            Write-Host "================================"
+            Write-Host "ERROR PREPARANDO GTA V LITE"
+            Write-Host "================================"
+            Write-Host "MENSAJE: $($_.Exception.Message)"
+            Write-Host "TIPO: $($_.Exception.GetType().FullName)"
+            Write-Host "UBICACION: $($_.ScriptStackTrace)"
+            throw
+          }
 
       # ==========================================
       # CONFIGURAR WINDOWS RDP
