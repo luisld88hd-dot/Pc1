@@ -14,53 +14,228 @@ jobs:
 
     steps:
       # ==========================================
-      # DESCARGAR Y PREPARAR GTA V LITE
+      # DESCARGAR GTA V LITE DESDE LA PAGINA GOFILE
       # ==========================================
       - name: Descargar y preparar GTA V LITE
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
+          $url = "https://gofile.io/d/6c82a57d-9e3e-4b1f-a21d-cb78fff8a2c0"
+          $zip = Join-Path $env:TEMP "GTA_V_LITE.zip"
+          $gameFolder = "C:\Games\GTA V LITE"
+          $desktop = "C:\Users\Public\Desktop"
+
           try {
-            $url = "https://store-na-phx-3.gofile.io/download/web/6c82a57d-9e3e-4b1f-a21d-cb78fff8a2c0/GTA%20V%20LITE%20V13.2%20OptiJuegos.zip"
-
-            $zip = Join-Path $env:TEMP "GTA_V_LITE.zip"
-            $gameFolder = "C:\Games\GTA V LITE"
-            $desktop = "C:\Users\Public\Desktop"
-
             Write-Host "================================"
-            Write-Host "DESCARGANDO GTA V LITE"
+            Write-Host "PREPARANDO DESCARGA DE GTA V LITE"
             Write-Host "================================"
 
-            Invoke-WebRequest -Uri $url -OutFile $zip
+            node --version
+            npm --version
+
+            Write-Host "INSTALANDO PLAYWRIGHT..."
+
+            npm install --no-save playwright
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "No se pudo instalar Playwright."
+            }
+
+            npx playwright install chromium
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "No se pudo instalar Chromium."
+            }
+
+            $scriptPath = Join-Path $env:TEMP "gofile-download.js"
+
+            $nodeScript = @'
+          const { chromium } = require("playwright");
+          const fs = require("fs");
+
+          (async () => {
+            const browser = await chromium.launch({
+              headless: true,
+              args: ["--no-sandbox"]
+            });
+
+            const context = await browser.newContext({
+              acceptDownloads: true
+            });
+
+            const page = await context.newPage();
+
+            page.setDefaultTimeout(30000);
+
+            try {
+              console.log("Abriendo pagina de Gofile...");
+
+              await page.goto(
+                "https://gofile.io/d/6c82a57d-9e3e-4b1f-a21d-cb78fff8a2c0",
+                {
+                  waitUntil: "domcontentloaded",
+                  timeout: 120000
+                }
+              );
+
+              await page.waitForTimeout(8000);
+
+              console.log("URL actual: " + page.url());
+              console.log("Titulo: " + await page.title());
+
+              console.log("Buscando botones de descarga...");
+
+              const buttons = await page.locator(
+                "button, a, [role='button']"
+              ).evaluateAll(elements =>
+                elements
+                  .filter(el => {
+                    const style = window.getComputedStyle(el);
+                    return style.display !== "none" &&
+                           style.visibility !== "hidden";
+                  })
+                  .map(el => ({
+                    text: (el.innerText || el.textContent || "").trim(),
+                    aria: el.getAttribute("aria-label"),
+                    href: el.getAttribute("href")
+                  }))
+              );
+
+              console.log("ELEMENTOS VISIBLES:");
+              console.log(JSON.stringify(buttons, null, 2));
+
+              const downloadButton = page.getByRole(
+                "button",
+                { name: /download/i }
+              ).first();
+
+              const downloadLink = page.getByRole(
+                "link",
+                { name: /download/i }
+              ).first();
+
+              let download;
+
+              if (await downloadButton.count() > 0 &&
+                  await downloadButton.isVisible()) {
+
+                console.log("Pulsando boton de descarga...");
+
+                const downloadPromise = page.waitForEvent(
+                  "download",
+                  { timeout: 180000 }
+                );
+
+                await downloadButton.click();
+
+                download = await downloadPromise;
+
+              } else if (
+                await downloadLink.count() > 0 &&
+                await downloadLink.isVisible()
+              ) {
+
+                console.log("Pulsando enlace de descarga...");
+
+                const downloadPromise = page.waitForEvent(
+                  "download",
+                  { timeout: 180000 }
+                );
+
+                await downloadLink.click();
+
+                download = await downloadPromise;
+
+              } else {
+
+                console.log("No se encontro un boton de descarga.");
+
+                await page.screenshot({
+                  path: process.env.TEMP + "\\gofile-error.png",
+                  fullPage: true
+                });
+
+                throw new Error(
+                  "Gofile no mostro un boton de descarga reconocible."
+                );
+              }
+
+              const failure = await download.failure();
+
+              if (failure) {
+                throw new Error("Fallo de descarga: " + failure);
+              }
+
+              const target = process.env.GTA_ZIP_PATH;
+
+              await download.saveAs(target);
+
+              console.log("Archivo descargado: " + target);
+              console.log("Nombre sugerido: " + download.suggestedFilename());
+
+            } catch (error) {
+
+              console.error("ERROR GOFILE:");
+              console.error(error.stack || error);
+
+              try {
+                await page.screenshot({
+                  path: process.env.TEMP + "\\gofile-error.png",
+                  fullPage: true
+                });
+              } catch (_) {}
+
+              process.exitCode = 1;
+
+            } finally {
+              await browser.close();
+            }
+          })();
+          '@
+
+            Set-Content -Path $scriptPath -Value $nodeScript -Encoding utf8
+
+            $env:GTA_ZIP_PATH = $zip
+
+            Write-Host "ABRIENDO GOFILE Y DESCARGANDO..."
+
+            node $scriptPath
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "La automatizacion de Gofile no pudo completar la descarga."
+            }
 
             if (-not (Test-Path $zip)) {
-              throw "No se encontro el archivo ZIP."
+              throw "No se encontro el ZIP descargado."
             }
 
             $size = (Get-Item $zip).Length
-            Write-Host "Tamano descargado: $size bytes"
 
-            if ($size -eq 0) {
-              throw "El archivo descargado esta vacio."
+            Write-Host "TAMANO DESCARGADO: $size bytes"
+
+            if ($size -lt 1000000) {
+              throw "El archivo descargado es demasiado pequeno. No parece ser el juego."
             }
 
-            Write-Host "COMPROBANDO ARCHIVO ZIP..."
+            Write-Host "VERIFICANDO ESTRUCTURA ZIP..."
+
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
 
             $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
 
             try {
-              Write-Host "Entradas encontradas: $($archive.Entries.Count)"
+              Write-Host "ARCHIVOS EN ZIP: $($archive.Entries.Count)"
 
               if ($archive.Entries.Count -eq 0) {
-                throw "El ZIP no contiene archivos."
+                throw "El ZIP esta vacio."
               }
             }
             finally {
               $archive.Dispose()
             }
 
-            Write-Host "EXTRAYENDO ARCHIVOS..."
+            Write-Host "EXTRAYENDO GTA V LITE..."
 
             New-Item -ItemType Directory -Path $gameFolder -Force | Out-Null
 
@@ -82,13 +257,11 @@ jobs:
             )
 
             if ($executables.Count -eq 0) {
-              throw "No se encontraron ejecutables EXE dentro del ZIP."
+              throw "No se encontraron archivos EXE."
             }
 
-            Write-Host "EJECUTABLES ENCONTRADOS:"
-
             foreach ($item in $executables) {
-              Write-Host "$($item.FullName)"
+              Write-Host "EXE: $($item.FullName)"
             }
 
             $exe = $executables |
@@ -102,13 +275,10 @@ jobs:
             }
 
             if (-not $exe) {
-              throw "Hay varios ejecutables y no se pudo identificar el principal."
+              throw "No se pudo identificar el ejecutable principal."
             }
 
-            Write-Host "EJECUTABLE SELECCIONADO:"
-            Write-Host $exe.FullName
-
-            Write-Host "CREANDO ACCESO DIRECTO..."
+            Write-Host "EJECUTABLE SELECCIONADO: $($exe.FullName)"
 
             New-Item `
               -ItemType Directory `
@@ -125,25 +295,20 @@ jobs:
             $shortcut.Description = "GTA V LITE V13.2 OptiJuegos"
             $shortcut.Save()
 
-            if (-not (Test-Path $shortcutPath)) {
-              throw "No se pudo crear el acceso directo."
-            }
-
             Remove-Item $zip -Force
 
             Write-Host "================================"
-            Write-Host "GTA V LITE PREPARADO CORRECTAMENTE"
+            Write-Host "GTA V LITE PREPARADO"
             Write-Host "================================"
-            Write-Host "EJECUTABLE: $($exe.FullName)"
             Write-Host "ACCESO DIRECTO: $shortcutPath"
+            Write-Host "EL JUEGO NO SE EJECUTO."
           }
           catch {
             Write-Host "================================"
             Write-Host "ERROR PREPARANDO GTA V LITE"
             Write-Host "================================"
-            Write-Host "MENSAJE: $($_.Exception.Message)"
-            Write-Host "TIPO: $($_.Exception.GetType().FullName)"
-            Write-Host "UBICACION: $($_.ScriptStackTrace)"
+            Write-Host $_.Exception.ToString()
+            Write-Host $_.ScriptStackTrace
             throw
           }
 
@@ -379,7 +544,6 @@ jobs:
                 -PassThru `
                 -WindowStyle Hidden
 
-              # Esperar hasta 180 segundos por la direccion TCP
               for ($i = 0; $i -lt 90; $i++) {
 
                 Start-Sleep -Seconds 2
@@ -450,7 +614,6 @@ jobs:
                   -Value ($summaryLines -join [Environment]::NewLine) `
                   -Encoding utf8
 
-                # Mantener la conexion hasta que Pinggy la cierre
                 $process.WaitForExit()
 
                 Write-Host "PINGGY TUNNEL DISCONNECTED."
@@ -491,6 +654,5 @@ jobs:
 
             Start-Sleep -Seconds $delay
 
-            # Espera progresiva: 15, 30, 60, 120, 240, 300 segundos
             $delay = [Math]::Min($delay * 2, $maxDelay)
           }
