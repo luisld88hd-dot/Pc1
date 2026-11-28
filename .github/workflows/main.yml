@@ -14,289 +14,298 @@ jobs:
 
     steps:
       # ==========================================
-      # DESCARGAR GTA V LITE USANDO GOOGLE CHROME
+      # 1. COMPROBAR ALMACENAMIENTO
       # ==========================================
-      - name: Descargar y preparar GTA V LITE
+      - name: Check storage on D drive
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
+          Write-Host "================================"
+          Write-Host "CHECKING AVAILABLE STORAGE"
+          Write-Host "================================"
+
+          Get-Volume | Format-Table DriveLetter, FileSystemLabel, Size, SizeRemaining
+
+          if (-not (Test-Path "D:\")) {
+            throw "D: is not available on this runner. GTA V LITE download cancelled."
+          }
+
+          $drive = Get-PSDrive D
+          $freeGB = [math]::Round($drive.Free / 1GB, 2)
+
+          Write-Host "D: FREE SPACE: $freeGB GB"
+
+          if ($freeGB -lt 65) {
+            throw "Not enough free space on D:. At least 65 GB is required for the download."
+          }
+
+          New-Item -ItemType Directory -Force -Path "D:\GTA V LITE" | Out-Null
+          New-Item -ItemType Directory -Force -Path "D:\GTA_DOWNLOAD" | Out-Null
+
+          "GTA_GAME_DIR=D:\GTA V LITE" | Out-File $env:GITHUB_ENV -Append
+          "GTA_DOWNLOAD_DIR=D:\GTA_DOWNLOAD" | Out-File $env:GITHUB_ENV -Append
+
+      # ==========================================
+      # 2. DESCARGAR GTA V LITE CON CHROME
+      # ==========================================
+      - name: Download GTA V LITE using Chrome
+        shell: pwsh
+        timeout-minutes: 240
+        run: |
+          $ErrorActionPreference = "Stop"
+
           $url = "https://store-na-phx-3.gofile.io/download/web/6c82a57d-9e3e-4b1f-a21d-cb78fff8a2c0/GTA%20V%20LITE%20V13.2%20OptiJuegos.zip"
-          $zip = Join-Path $env:TEMP "GTA_V_LITE.zip"
-          $gameFolder = "C:\Games\GTA V LITE"
-          $desktop = "C:\Users\Public\Desktop"
+          $downloadDir = $env:GTA_DOWNLOAD_DIR
+          $profileDir = Join-Path $env:RUNNER_TEMP "ChromeGTAProfile"
 
-          $toolsDir = Join-Path $env:RUNNER_TEMP "gofile-tools"
-          $modulePath = Join-Path $toolsDir "node_modules\playwright"
+          New-Item -ItemType Directory -Force -Path $downloadDir, $profileDir | Out-Null
 
-          try {
-            Write-Host "================================"
-            Write-Host "PREPARANDO GOOGLE CHROME"
-            Write-Host "================================"
+          $chromeCandidates = @(
+            "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe",
+            "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+            "${env:LOCALAPPDATA}\Google\Chrome\Application\chrome.exe"
+          )
 
-            node --version
-            npm --version
+          $chrome = $chromeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 
-            New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
+          if (-not $chrome) {
+            throw "Google Chrome was not found on this runner."
+          }
 
-            npm install --prefix "$toolsDir" --no-save playwright
-
-            if ($LASTEXITCODE -ne 0) {
-              throw "No se pudo instalar Playwright."
+          $preferences = @{
+            download = @{
+              default_directory = $downloadDir
+              prompt_for_download = $false
+              directory_upgrade = $true
             }
-
-            if (-not (Test-Path "$modulePath\package.json")) {
-              throw "No se encontro Playwright."
-            }
-
-            $env:PLAYWRIGHT_MODULE = $modulePath
-            $env:GTA_ZIP_PATH = $zip
-            $env:GOFILE_URL = $url
-
-            $scriptPath = Join-Path $env:RUNNER_TEMP "gofile-download.js"
-
-            $nodeScript = @'
-          const { chromium } = require(process.env.PLAYWRIGHT_MODULE);
-          const fs = require("fs");
-
-          (async () => {
-            let browser;
-
-            try {
-              console.log("Iniciando Google Chrome...");
-
-              browser = await chromium.launch({
-                channel: "chrome",
-                headless: true
-              });
-
-              const context = await browser.newContext({
-                acceptDownloads: true
-              });
-
-              const page = await context.newPage();
-
-              console.log("Preparando captura automatica de descarga...");
-
-              // IMPORTANTE:
-              // El evento se espera ANTES de abrir el enlace.
-              // Gofile puede iniciar la descarga automaticamente
-              // sin mostrar ningun boton.
-
-              const downloadPromise = page.waitForEvent("download", {
-                timeout: 240000
-              });
-
-              console.log("Abriendo enlace original de Gofile:");
-              console.log(process.env.GOFILE_URL);
-
-              try {
-                await page.goto(process.env.GOFILE_URL, {
-                  waitUntil: "commit",
-                  timeout: 120000
-                });
-              } catch (navigationError) {
-                console.log(
-                  "La navegacion termino o fue interrumpida por la descarga: " +
-                  navigationError.message
-                );
-              }
-
-              console.log("Esperando que Chrome reciba el archivo...");
-
-              const download = await downloadPromise;
-
-              console.log(
-                "Nombre del archivo: " + download.suggestedFilename()
-              );
-
-              const failure = await download.failure();
-
-              if (failure) {
-                throw new Error("Error de descarga: " + failure);
-              }
-
-              const destination = process.env.GTA_ZIP_PATH;
-
-              await download.saveAs(destination);
-
-              if (!fs.existsSync(destination)) {
-                throw new Error("Chrome no guardo el archivo.");
-              }
-
-              const stats = fs.statSync(destination);
-
-              console.log("DESCARGA COMPLETADA.");
-              console.log("Archivo: " + destination);
-              console.log("Tamano: " + stats.size + " bytes");
-
-              if (stats.size === 0) {
-                throw new Error("El archivo descargado esta vacio.");
-              }
-
-            } catch (error) {
-              console.error("ERROR EN GOOGLE CHROME:");
-              console.error(error.stack || error);
-              process.exitCode = 1;
-
-            } finally {
-              if (browser) {
-                await browser.close();
+            profile = @{
+              default_content_setting_values = @{
+                automatic_downloads = 1
               }
             }
-          })();
-          '@
+          } | ConvertTo-Json -Depth 10
 
-            Set-Content `
-              -Path $scriptPath `
-              -Value $nodeScript `
-              -Encoding utf8
+          $defaultProfile = Join-Path $profileDir "Default"
+          New-Item -ItemType Directory -Force -Path $defaultProfile | Out-Null
 
-            Write-Host "================================"
-            Write-Host "ABRIENDO ENLACE ORIGINAL EN CHROME"
-            Write-Host "================================"
+          $preferences | Set-Content -LiteralPath (Join-Path $defaultProfile "Preferences") -Encoding UTF8
 
-            node $scriptPath
+          Write-Host "================================"
+          Write-Host "STARTING GTA V LITE DOWNLOAD"
+          Write-Host "================================"
+          Write-Host "Browser: $chrome"
+          Write-Host "Destination: $downloadDir"
+          Write-Host "Expected size: approximately 43.9 GB"
+          Write-Host ""
 
-            if ($LASTEXITCODE -ne 0) {
-              throw "Chrome no pudo completar la descarga de Gofile."
-            }
+          $chromeArgs = @(
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--user-data-dir=$profileDir",
+            "--disable-dev-shm-usage",
+            $url
+          )
 
-            if (-not (Test-Path $zip)) {
-              throw "No se encontro el ZIP descargado."
-            }
+          $browser = Start-Process -FilePath $chrome -ArgumentList $chromeArgs -PassThru
 
-            $size = (Get-Item $zip).Length
+          $startTime = Get-Date
+          $lastBytes = 0
+          $lastTime = Get-Date
+          $lastReport = Get-Date
+          $completedFile = $null
 
-            Write-Host "TAMANO DESCARGADO: $size bytes"
+          while (((Get-Date) - $startTime).TotalMinutes -lt 240) {
+            Start-Sleep -Seconds 5
 
-            if ($size -lt 1000000) {
-              throw "El archivo es demasiado pequeno. No parece ser el juego."
-            }
-
-            Write-Host "VERIFICANDO ESTRUCTURA ZIP..."
-
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-
-            $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
-
-            try {
-              Write-Host "ARCHIVOS EN ZIP: $($archive.Entries.Count)"
-
-              if ($archive.Entries.Count -eq 0) {
-                throw "El ZIP no contiene archivos."
-              }
-            }
-            finally {
-              $archive.Dispose()
-            }
-
-            Write-Host "EXTRAYENDO GTA V LITE..."
-
-            New-Item -ItemType Directory -Path $gameFolder -Force | Out-Null
-
-            Expand-Archive `
-              -LiteralPath $zip `
-              -DestinationPath $gameFolder `
-              -Force
-
-            Write-Host "EXTRACCION COMPLETADA."
-
-            Write-Host "BUSCANDO EJECUTABLES..."
-
-            $executables = @(
-              Get-ChildItem `
-                -LiteralPath $gameFolder `
-                -Filter "*.exe" `
-                -File `
-                -Recurse
-            )
-
-            if ($executables.Count -eq 0) {
-              throw "No se encontraron archivos EXE."
-            }
-
-            foreach ($item in $executables) {
-              Write-Host "EXE: $($item.FullName)"
-            }
-
-            $exe = $executables |
-              Where-Object {
-                $_.Name -in @("GTA5.exe", "PlayGTAV.exe")
-              } |
+            $partial = Get-ChildItem -LiteralPath $downloadDir -Filter "*.crdownload" -File -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime -Descending |
               Select-Object -First 1
 
-            if (-not $exe -and $executables.Count -eq 1) {
-              $exe = $executables[0]
+            $zip = Get-ChildItem -LiteralPath $downloadDir -Filter "*.zip" -File -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime -Descending |
+              Select-Object -First 1
+
+            if ($zip -and -not $partial) {
+              if ($zip.Length -gt 1GB) {
+                $completedFile = $zip.FullName
+                break
+              }
             }
 
-            if (-not $exe) {
-              throw "No se pudo identificar el ejecutable principal."
+            $currentBytes = 0
+            if ($partial) {
+              $currentBytes = $partial.Length
+            } elseif ($zip) {
+              $currentBytes = $zip.Length
             }
 
-            Write-Host "EJECUTABLE SELECCIONADO: $($exe.FullName)"
+            $now = Get-Date
+            $elapsed = ($now - $lastTime).TotalSeconds
 
-            New-Item `
-              -ItemType Directory `
-              -Path $desktop `
-              -Force | Out-Null
+            if (($now - $lastReport).TotalSeconds -ge 15) {
+              $downloadedGB = [math]::Round($currentBytes / 1GB, 2)
+              $percent = [math]::Min(100, [math]::Round(($currentBytes / (43.9GB)) * 100, 2))
 
-            $shortcutPath = Join-Path $desktop "GTA V LITE.lnk"
+              $speed = 0
+              if ($elapsed -gt 0) {
+                $speed = [math]::Max(0, ($currentBytes - $lastBytes) / $elapsed)
+              }
 
-            $shell = New-Object -ComObject WScript.Shell
-            $shortcut = $shell.CreateShortcut($shortcutPath)
+              $speedMB = [math]::Round($speed / 1MB, 2)
+              $remaining = 43.9GB - $currentBytes
 
-            $shortcut.TargetPath = $exe.FullName
-            $shortcut.WorkingDirectory = $exe.DirectoryName
-            $shortcut.Description = "GTA V LITE V13.2 OptiJuegos"
-            $shortcut.Save()
+              if ($speed -gt 0) {
+                $etaSeconds = [math]::Max(0, $remaining / $speed)
+                $eta = [TimeSpan]::FromSeconds($etaSeconds).ToString("hh\:mm\:ss")
+              } else {
+                $eta = "Calculating..."
+              }
 
-            Remove-Item $zip -Force
+              Write-Host "DOWNLOAD: $downloadedGB / 43.9 GB ($percent%) | SPEED: $speedMB MB/s | ETA: $eta"
 
-            Write-Host "================================"
-            Write-Host "GTA V LITE PREPARADO CORRECTAMENTE"
-            Write-Host "================================"
-            Write-Host "ACCESO DIRECTO: $shortcutPath"
-            Write-Host "EL JUEGO NO SE EJECUTO."
+              $lastBytes = $currentBytes
+              $lastTime = $now
+              $lastReport = $now
+            }
           }
-          catch {
-            Write-Host "================================"
-            Write-Host "ERROR PREPARANDO GTA V LITE"
-            Write-Host "================================"
-            Write-Host $_.Exception.ToString()
-            Write-Host $_.ScriptStackTrace
-            throw
+
+          if (-not $completedFile) {
+            throw "Download did not finish within 240 minutes. Check the Chrome download and Gofile response."
+          }
+
+          Write-Host ""
+          Write-Host "DOWNLOAD COMPLETED"
+          Write-Host "File: $completedFile"
+          Write-Host "Size: $([math]::Round((Get-Item $completedFile).Length / 1GB, 2)) GB"
+
+          "GTA_ZIP_PATH=$completedFile" | Out-File $env:GITHUB_ENV -Append
+
+          if ($browser -and -not $browser.HasExited) {
+            Stop-Process -Id $browser.Id -Force -ErrorAction SilentlyContinue
           }
 
       # ==========================================
-      # CONFIGURAR WINDOWS RDP
+      # 3. EXTRAER GTA V LITE
+      # ==========================================
+      - name: Extract GTA V LITE
+        shell: pwsh
+        timeout-minutes: 90
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $archive = $env:GTA_ZIP_PATH
+          $destination = $env:GTA_GAME_DIR
+
+          if (-not (Test-Path -LiteralPath $archive)) {
+            throw "GTA V LITE ZIP file was not found."
+          }
+
+          Write-Host "================================"
+          Write-Host "EXTRACTING GTA V LITE"
+          Write-Host "================================"
+          Write-Host "Archive: $archive"
+          Write-Host "Destination: $destination"
+
+          $sevenZipCandidates = @(
+            "${env:ProgramFiles}\7-Zip\7z.exe",
+            "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
+          )
+
+          $sevenZip = $sevenZipCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $sevenZip) {
+            $sevenZipCommand = Get-Command 7z.exe -ErrorAction SilentlyContinue
+            if ($sevenZipCommand) {
+              $sevenZip = $sevenZipCommand.Source
+            }
+          }
+
+          if ($sevenZip) {
+            & $sevenZip x $archive "-o$destination" -y -bsp1
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "7-Zip extraction failed with exit code $LASTEXITCODE."
+            }
+          } else {
+            Write-Host "7-Zip not found. Using Windows Expand-Archive."
+            Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
+          }
+
+          Write-Host ""
+          Write-Host "EXTRACTION COMPLETED"
+
+          $gameExe = Get-ChildItem -LiteralPath $destination -Filter "GTA5.exe" -File -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+
+          if (-not $gameExe) {
+            $gameExe = Get-ChildItem -LiteralPath $destination -Filter "PlayGTAV.exe" -File -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+          }
+
+          if (-not $gameExe) {
+            Write-Host "WARNING: GTA5.exe or PlayGTAV.exe was not found."
+            Write-Host "The archive may use a different executable name."
+          } else {
+            Write-Host "GAME EXECUTABLE: $($gameExe.FullName)"
+            "GTA_GAME_EXE=$($gameExe.FullName)" | Out-File $env:GITHUB_ENV -Append
+          }
+
+      # ==========================================
+      # 4. CREAR ACCESO DIRECTO
+      # ==========================================
+      - name: Create GTA V LITE desktop shortcut
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $gameExe = $env:GTA_GAME_EXE
+
+          if (-not $gameExe -or -not (Test-Path -LiteralPath $gameExe)) {
+            throw "Game executable not found. Cannot create desktop shortcut."
+          }
+
+          $desktop = "C:\Users\Public\Desktop"
+          New-Item -ItemType Directory -Force -Path $desktop | Out-Null
+
+          $shortcutPath = Join-Path $desktop "GTA V LITE.lnk"
+
+          $shell = New-Object -ComObject WScript.Shell
+          $shortcut = $shell.CreateShortcut($shortcutPath)
+
+          $shortcut.TargetPath = $gameExe
+          $shortcut.WorkingDirectory = Split-Path -Parent $gameExe
+          $shortcut.Description = "GTA V LITE"
+          $shortcut.Save()
+
+          Write-Host "Desktop shortcut created:"
+          Write-Host $shortcutPath
+          Write-Host "The game will NOT be launched automatically."
+
+      # ==========================================
+      # 5. CONFIGURAR WINDOWS RDP
       # ==========================================
       - name: Configure Windows RDP
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          Set-ItemProperty `
-            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-            -Name 'fDenyTSConnections' -Value 0
-
-          Set-ItemProperty `
-            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name 'UserAuthentication' -Value 1
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1
 
           Set-Service -Name TermService -StartupType Automatic
           Restart-Service -Name TermService -Force
 
           netsh advfirewall firewall delete rule name="RDP-Pinggy"
-
-          netsh advfirewall firewall add rule `
-            name="RDP-Pinggy" `
-            dir=in action=allow protocol=TCP localport=3389
+          netsh advfirewall firewall add rule name="RDP-Pinggy" dir=in action=allow protocol=TCP localport=3389
 
           Write-Host "RDP configured."
 
       # ==========================================
-      # CREAR USUARIO Y CONTRASEÑA
+      # 6. CREAR USUARIO RDP
       # ==========================================
       - name: Create RDP User and Password
         shell: pwsh
@@ -326,24 +335,15 @@ jobs:
           if (Get-LocalUser -Name "Skyro" -ErrorAction SilentlyContinue) {
             Set-LocalUser -Name "Skyro" -Password $securePass
           } else {
-            New-LocalUser `
-              -Name "Skyro" `
-              -Password $securePass `
-              -AccountNeverExpires
+            New-LocalUser -Name "Skyro" -Password $securePass -AccountNeverExpires
           }
 
-          Add-LocalGroupMember `
-            -Group "Administrators" `
-            -Member "Skyro" `
-            -ErrorAction SilentlyContinue
-
-          Add-LocalGroupMember `
-            -Group "Remote Desktop Users" `
-            -Member "Skyro" `
-            -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Administrators" -Member "Skyro" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Skyro" -ErrorAction SilentlyContinue
 
           "RDP_PASSWORD=$password" | Out-File $env:GITHUB_ENV -Append
 
+          Write-Host ""
           Write-Host "================================"
           Write-Host "RDP USER CREATED"
           Write-Host "USERNAME: Skyro"
@@ -351,7 +351,7 @@ jobs:
           Write-Host "================================"
 
       # ==========================================
-      # VERIFICAR RDP
+      # 7. VERIFICAR RDP
       # ==========================================
       - name: Verify RDP Service
         shell: pwsh
@@ -359,10 +359,7 @@ jobs:
           $ready = $false
 
           for ($i = 0; $i -lt 30; $i++) {
-            $test = Test-NetConnection `
-              -ComputerName 127.0.0.1 `
-              -Port 3389 `
-              -WarningAction SilentlyContinue
+            $test = Test-NetConnection -ComputerName 127.0.0.1 -Port 3389 -WarningAction SilentlyContinue
 
             if ($test.TcpTestSucceeded) {
               $ready = $true
@@ -379,7 +376,7 @@ jobs:
           Write-Host "RDP port 3389 is ready."
 
       # ==========================================
-      # COMPROBAR OPENSSH
+      # 8. COMPROBAR OPENSSH
       # ==========================================
       - name: Check OpenSSH Client
         shell: pwsh
@@ -389,10 +386,7 @@ jobs:
           $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
 
           if (-not $ssh) {
-            Add-WindowsCapability `
-              -Online `
-              -Name OpenSSH.Client~~~~0.0.1.0
-
+            Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0
             $ssh = Get-Command ssh.exe -ErrorAction Stop
           }
 
@@ -402,7 +396,7 @@ jobs:
           Write-Host "SSH Keygen: $($sshKeygen.Source)"
 
       # ==========================================
-      # GENERAR CLAVE SSH
+      # 9. GENERAR CLAVE SSH
       # ==========================================
       - name: Generate Passwordless SSH Key
         shell: pwsh
@@ -412,17 +406,11 @@ jobs:
           $sshKeygen = (Get-Command ssh-keygen.exe -ErrorAction Stop).Source
           $keyPath = Join-Path $env:RUNNER_TEMP "pinggy_ed25519"
 
-          Remove-Item $keyPath, "$keyPath.pub" `
-            -Force -ErrorAction SilentlyContinue
+          Remove-Item $keyPath, "$keyPath.pub" -Force -ErrorAction SilentlyContinue
 
           $emptyPassphrase = [string]::Empty
 
-          & $sshKeygen `
-            -q `
-            -t ed25519 `
-            -N $emptyPassphrase `
-            -f $keyPath `
-            -C "github-actions-pinggy"
+          & $sshKeygen -q -t ed25519 -N $emptyPassphrase -f $keyPath -C "github-actions-pinggy"
 
           if ($LASTEXITCODE -ne 0) {
             throw "SSH key generation failed."
@@ -435,7 +423,7 @@ jobs:
           Write-Host "Passwordless SSH key created successfully."
 
       # ==========================================
-      # PINGGY TCP TUNNEL CON RECONEXION
+      # 10. PINGGY TCP TUNNEL AUTO RECONNECT
       # ==========================================
       - name: Pinggy TCP Tunnel Auto Reconnect
         shell: pwsh
@@ -473,10 +461,7 @@ jobs:
 
             try {
               $sshArgs = @(
-                "-v",
-                "-T",
-                "-p", "443",
-                "-i", $keyPath,
+                "-v", "-T", "-p", "443", "-i", $keyPath,
                 "-o", "IdentitiesOnly=yes",
                 "-o", "PreferredAuthentications=publickey",
                 "-o", "BatchMode=yes",
@@ -489,13 +474,7 @@ jobs:
                 "tcp@free.pinggy.io"
               )
 
-              $process = Start-Process `
-                -FilePath $ssh `
-                -ArgumentList $sshArgs `
-                -RedirectStandardOutput $out `
-                -RedirectStandardError $err `
-                -PassThru `
-                -WindowStyle Hidden
+              $process = Start-Process -FilePath $ssh -ArgumentList $sshArgs -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -WindowStyle Hidden
 
               for ($i = 0; $i -lt 90; $i++) {
                 Start-Sleep -Seconds 2
@@ -530,12 +509,13 @@ jobs:
                 Write-Host "       NEW RDP ADDRESS AVAILABLE"
                 Write-Host "########################################"
                 Write-Host "CONNECTION NUMBER: $connectionNumber"
-                Write-Host "ADDRESS: $endpoint"
+                Write-Host "ADDRESS:  $endpoint"
                 Write-Host "USERNAME: Skyro"
                 Write-Host "PASSWORD: $env:RDP_PASSWORD"
                 Write-Host "STATUS: CONNECTED"
                 Write-Host "TIME: $now"
                 Write-Host "########################################"
+                Write-Host ""
 
                 Write-Output "::notice title=RDP address updated::New Pinggy address: $endpoint"
 
@@ -545,11 +525,11 @@ jobs:
                   ""
                   "**Conexión:** $connectionNumber"
                   ""
-                  '**Dirección:** `' + $endpoint + '`'
+                  "**Dirección:** ``$endpoint``"
                   ""
-                  '**Usuario:** `Skyro`'
+                  "**Usuario:** ``Skyro``"
                   ""
-                  '**Contraseña:** `' + $env:RDP_PASSWORD + '`'
+                  "**Contraseña:** ``$env:RDP_PASSWORD``"
                   ""
                   "**Estado:** CONNECTED"
                   ""
@@ -558,23 +538,21 @@ jobs:
                   "---"
                 )
 
-                Add-Content `
-                  -LiteralPath $env:GITHUB_STEP_SUMMARY `
-                  -Value ($summaryLines -join [Environment]::NewLine) `
-                  -Encoding utf8
+                Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summaryLines -join [Environment]::NewLine) -Encoding utf8
 
                 $process.WaitForExit()
 
                 Write-Host "PINGGY TUNNEL DISCONNECTED."
-              }
-              else {
+              } else {
                 Write-Host "Pinggy did not provide a TCP address."
 
                 if (Test-Path $out) {
+                  Write-Host "----- PINGGY OUTPUT -----"
                   Get-Content $out
                 }
 
                 if (Test-Path $err) {
+                  Write-Host "----- SSH OUTPUT -----"
                   Get-Content $err
                 }
 
@@ -582,8 +560,7 @@ jobs:
                   Stop-Process -Id $process.Id -Force
                 }
               }
-            }
-            catch {
+            } catch {
               Write-Host "Tunnel error: $($_.Exception.Message)"
 
               if ($process -and -not $process.HasExited) {
@@ -591,8 +568,12 @@ jobs:
               }
             }
 
-            Write-Host "RECONNECTION IN $delay SECONDS"
-            Start-Sleep -Seconds $delay
+            Write-Host ""
+            Write-Host "================================"
+            Write-Host "RECONNECTION WAIT"
+            Write-Host "Next attempt in $delay seconds."
+            Write-Host "================================"
 
+            Start-Sleep -Seconds $delay
             $delay = [Math]::Min($delay * 2, $maxDelay)
           }
