@@ -14,7 +14,7 @@ jobs:
 
     steps:
       # ==========================================
-      # DESCARGAR GTA V LITE DESDE LA PAGINA GOFILE
+      # DESCARGAR Y PREPARAR GTA V LITE
       # ==========================================
       - name: Descargar y preparar GTA V LITE
         shell: pwsh
@@ -26,38 +26,61 @@ jobs:
           $gameFolder = "C:\Games\GTA V LITE"
           $desktop = "C:\Users\Public\Desktop"
 
+          $toolsDir = Join-Path $env:RUNNER_TEMP "gofile-tools"
+          $modulePath = Join-Path $toolsDir "node_modules\playwright"
+
           try {
             Write-Host "================================"
             Write-Host "PREPARANDO DESCARGA DE GTA V LITE"
             Write-Host "================================"
 
+            Write-Host "Node:"
             node --version
+
+            Write-Host "NPM:"
             npm --version
 
-            Write-Host "INSTALANDO PLAYWRIGHT..."
+            Write-Host "INSTALANDO PLAYWRIGHT EN CARPETA FIJA..."
 
-            npm install --no-save playwright
+            New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
+
+            npm install --prefix "$toolsDir" --no-save playwright
 
             if ($LASTEXITCODE -ne 0) {
               throw "No se pudo instalar Playwright."
             }
 
-            npx playwright install chromium
+            if (-not (Test-Path "$modulePath\package.json")) {
+              throw "Playwright no se encuentra en la ruta esperada: $modulePath"
+            }
+
+            $env:PLAYWRIGHT_MODULE = $modulePath
+
+            Write-Host "PLAYWRIGHT INSTALADO:"
+            Write-Host $modulePath
+
+            Write-Host "INSTALANDO CHROMIUM..."
+
+            $playwrightCli = Join-Path $modulePath "cli.js"
+
+            if (-not (Test-Path $playwrightCli)) {
+              throw "No se encontro la herramienta CLI de Playwright."
+            }
+
+            node $playwrightCli install chromium
 
             if ($LASTEXITCODE -ne 0) {
               throw "No se pudo instalar Chromium."
             }
 
-            $scriptPath = Join-Path $env:TEMP "gofile-download.js"
+            $scriptPath = Join-Path $env:RUNNER_TEMP "gofile-download.js"
 
             $nodeScript = @'
-          const { chromium } = require("playwright");
-          const fs = require("fs");
+          const { chromium } = require(process.env.PLAYWRIGHT_MODULE);
 
           (async () => {
             const browser = await chromium.launch({
-              headless: true,
-              args: ["--no-sandbox"]
+              headless: true
             });
 
             const context = await browser.newContext({
@@ -79,77 +102,87 @@ jobs:
                 }
               );
 
-              await page.waitForTimeout(8000);
+              await page.waitForTimeout(10000);
 
               console.log("URL actual: " + page.url());
               console.log("Titulo: " + await page.title());
 
-              console.log("Buscando botones de descarga...");
+              console.log("Buscando elementos de descarga...");
 
-              const buttons = await page.locator(
+              const elements = await page.locator(
                 "button, a, [role='button']"
-              ).evaluateAll(elements =>
-                elements
-                  .filter(el => {
-                    const style = window.getComputedStyle(el);
-                    return style.display !== "none" &&
-                           style.visibility !== "hidden";
-                  })
-                  .map(el => ({
-                    text: (el.innerText || el.textContent || "").trim(),
-                    aria: el.getAttribute("aria-label"),
-                    href: el.getAttribute("href")
-                  }))
+              ).evaluateAll(items =>
+                items.map(el => ({
+                  text: (el.innerText || el.textContent || "").trim(),
+                  aria: el.getAttribute("aria-label"),
+                  href: el.getAttribute("href"),
+                  visible: !!(
+                    el.offsetWidth ||
+                    el.offsetHeight ||
+                    el.getClientRects().length
+                  )
+                }))
               );
 
-              console.log("ELEMENTOS VISIBLES:");
-              console.log(JSON.stringify(buttons, null, 2));
+              console.log(JSON.stringify(elements, null, 2));
 
-              const downloadButton = page.getByRole(
-                "button",
-                { name: /download/i }
-              ).first();
+              const candidates = page.locator(
+                "button, a, [role='button']"
+              );
 
-              const downloadLink = page.getByRole(
-                "link",
-                { name: /download/i }
-              ).first();
+              let download = null;
 
-              let download;
+              for (let i = 0; i < await candidates.count(); i++) {
+                const candidate = candidates.nth(i);
 
-              if (await downloadButton.count() > 0 &&
-                  await downloadButton.isVisible()) {
+                if (!(await candidate.isVisible().catch(() => false))) {
+                  continue;
+                }
 
-                console.log("Pulsando boton de descarga...");
+                const text = (
+                  await candidate.innerText().catch(() => "")
+                ).trim();
 
-                const downloadPromise = page.waitForEvent(
-                  "download",
-                  { timeout: 180000 }
-                );
+                const aria = (
+                  await candidate.getAttribute("aria-label")
+                ) || "";
 
-                await downloadButton.click();
+                const href = (
+                  await candidate.getAttribute("href")
+                ) || "";
 
-                download = await downloadPromise;
+                const description = `${text} ${aria} ${href}`;
 
-              } else if (
-                await downloadLink.count() > 0 &&
-                await downloadLink.isVisible()
-              ) {
+                if (!/download|descargar/i.test(description)) {
+                  continue;
+                }
 
-                console.log("Pulsando enlace de descarga...");
+                console.log("Elemento candidato: " + description);
 
-                const downloadPromise = page.waitForEvent(
-                  "download",
-                  { timeout: 180000 }
-                );
+                try {
+                  const promise = page.waitForEvent("download", {
+                    timeout: 30000
+                  });
 
-                await downloadLink.click();
+                  await candidate.click();
 
-                download = await downloadPromise;
+                  download = await promise;
+                  break;
 
-              } else {
+                } catch (error) {
+                  console.log(
+                    "Este elemento no inicio una descarga: " +
+                    error.message
+                  );
+                }
+              }
 
-                console.log("No se encontro un boton de descarga.");
+              if (!download) {
+                console.log("Esperando posibles cambios de pagina...");
+
+                await page.waitForTimeout(5000);
+
+                console.log("URL final: " + page.url());
 
                 await page.screenshot({
                   path: process.env.TEMP + "\\gofile-error.png",
@@ -157,7 +190,7 @@ jobs:
                 });
 
                 throw new Error(
-                  "Gofile no mostro un boton de descarga reconocible."
+                  "No se pudo detectar una descarga iniciada por Gofile."
                 );
               }
 
@@ -171,11 +204,12 @@ jobs:
 
               await download.saveAs(target);
 
-              console.log("Archivo descargado: " + target);
-              console.log("Nombre sugerido: " + download.suggestedFilename());
+              console.log("Descarga guardada en: " + target);
+              console.log(
+                "Nombre original: " + download.suggestedFilename()
+              );
 
             } catch (error) {
-
               console.error("ERROR GOFILE:");
               console.error(error.stack || error);
 
@@ -194,7 +228,10 @@ jobs:
           })();
           '@
 
-            Set-Content -Path $scriptPath -Value $nodeScript -Encoding utf8
+            Set-Content `
+              -Path $scriptPath `
+              -Value $nodeScript `
+              -Encoding utf8
 
             $env:GTA_ZIP_PATH = $zip
 
@@ -207,7 +244,7 @@ jobs:
             }
 
             if (-not (Test-Path $zip)) {
-              throw "No se encontro el ZIP descargado."
+              throw "No se encontro el archivo descargado."
             }
 
             $size = (Get-Item $zip).Length
@@ -215,10 +252,10 @@ jobs:
             Write-Host "TAMANO DESCARGADO: $size bytes"
 
             if ($size -lt 1000000) {
-              throw "El archivo descargado es demasiado pequeno. No parece ser el juego."
+              throw "El archivo es demasiado pequeno para ser el juego."
             }
 
-            Write-Host "VERIFICANDO ESTRUCTURA ZIP..."
+            Write-Host "VERIFICANDO ZIP..."
 
             Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -228,7 +265,7 @@ jobs:
               Write-Host "ARCHIVOS EN ZIP: $($archive.Entries.Count)"
 
               if ($archive.Entries.Count -eq 0) {
-                throw "El ZIP esta vacio."
+                throw "El ZIP no contiene archivos."
               }
             }
             finally {
@@ -278,7 +315,7 @@ jobs:
               throw "No se pudo identificar el ejecutable principal."
             }
 
-            Write-Host "EJECUTABLE SELECCIONADO: $($exe.FullName)"
+            Write-Host "EJECUTABLE: $($exe.FullName)"
 
             New-Item `
               -ItemType Directory `
@@ -502,7 +539,6 @@ jobs:
           $connectionNumber = 0
 
           while ($true) {
-
             $attempt++
 
             Write-Host ""
@@ -511,14 +547,12 @@ jobs:
             Write-Host "ATTEMPT: $attempt"
             Write-Host "================================"
 
-            Remove-Item $out, $err `
-              -Force -ErrorAction SilentlyContinue
+            Remove-Item $out, $err -Force -ErrorAction SilentlyContinue
 
             $process = $null
             $endpoint = $null
 
             try {
-
               $sshArgs = @(
                 "-v",
                 "-T",
@@ -545,7 +579,6 @@ jobs:
                 -WindowStyle Hidden
 
               for ($i = 0; $i -lt 90; $i++) {
-
                 Start-Sleep -Seconds 2
 
                 $logs = ""
@@ -569,10 +602,8 @@ jobs:
               }
 
               if ($endpoint) {
-
                 $connectionNumber++
                 $delay = 15
-
                 $now = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
                 Write-Host ""
@@ -586,7 +617,6 @@ jobs:
                 Write-Host "STATUS: CONNECTED"
                 Write-Host "TIME: $now"
                 Write-Host "########################################"
-                Write-Host ""
 
                 Write-Output "::notice title=RDP address updated::New Pinggy address: $endpoint"
 
@@ -617,18 +647,15 @@ jobs:
                 $process.WaitForExit()
 
                 Write-Host "PINGGY TUNNEL DISCONNECTED."
-
-              } else {
-
+              }
+              else {
                 Write-Host "Pinggy did not provide a TCP address."
 
                 if (Test-Path $out) {
-                  Write-Host "----- PINGGY OUTPUT -----"
                   Get-Content $out
                 }
 
                 if (Test-Path $err) {
-                  Write-Host "----- SSH OUTPUT -----"
                   Get-Content $err
                 }
 
@@ -636,9 +663,8 @@ jobs:
                   Stop-Process -Id $process.Id -Force
                 }
               }
-
-            } catch {
-
+            }
+            catch {
               Write-Host "Tunnel error: $($_.Exception.Message)"
 
               if ($process -and -not $process.HasExited) {
@@ -646,12 +672,7 @@ jobs:
               }
             }
 
-            Write-Host ""
-            Write-Host "================================"
-            Write-Host "RECONNECTION WAIT"
-            Write-Host "Next attempt in $delay seconds."
-            Write-Host "================================"
-
+            Write-Host "RECONNECTION IN $delay SECONDS"
             Start-Sleep -Seconds $delay
 
             $delay = [Math]::Min($delay * 2, $maxDelay)
